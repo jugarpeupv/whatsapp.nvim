@@ -50,10 +50,16 @@ function M.ensure_buf()
   map("<CR>", function()
     if S.view then
       wa.close_view()
+      return
+    end
+    local m = M.message_under_cursor()
+    local c = m and S.chat_by_jid[m.chat_jid]
+    if m and m.from_me and c and c.is_group then
+      wa.message_menu(m)
     else
       wa.media_menu(M.media_target())
     end
-  end, "Media menu, or close the picture")
+  end, "Status, media menu, or close the picture")
   map("gx", function()
     local url = M.link_target()
     if url then

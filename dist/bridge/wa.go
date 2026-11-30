@@ -500,6 +500,11 @@ func (w *WA) handleMessage(evt *events.Message, live bool) {
 		Waveform:   e.Waveform,
 		raw:        raw,
 	}
+	if m.FromMe && live && chat.Server != types.GroupServer {
+		// A live direct send is at least on the server; history carries no
+		// receipt, and groups wait for per-participant tracking.
+		m.Receipt = ReceiptSent
+	}
 	name := w.chatName(ctx, chat, evt.Info.PushName, evt.Info.IsGroup)
 	if err := w.store.UpsertChat(chat.String(), name, evt.Info.IsGroup, m.TS); err != nil {
 		w.log.Warnf("upsert chat: %v", err)
@@ -528,31 +533,112 @@ func (w *WA) handleMessage(evt *events.Message, live bool) {
 	w.out.Emit("message", map[string]interface{}{"chat_name": name, "message": m})
 }
 
-// handleReceipt follows reads made on the phone or another linked device.
-// Those devices tell the others through our own read receipts, type read
-// or, with read receipts turned off, read-self; the app state mark-read
-// patch only covers the explicit "Mark as read" toggle.
+// handleReceipt follows receipts in both directions. Our own receipts come
+// from the phone or another linked device and mean incoming messages were
+// read there. The other side's receipts mean our messages were delivered or
+// read, which is what the two ticks show in a direct chat.
 func (w *WA) handleReceipt(evt *events.Receipt) {
-	if !evt.IsFromMe || (evt.Type != types.ReceiptTypeRead && evt.Type != types.ReceiptTypeReadSelf) {
+	ctx := context.Background()
+	chat := w.canonical(ctx, evt.Chat, evt.RecipientAlt)
+	chatJID := chat.String()
+
+	if evt.IsFromMe {
+		if evt.Type != types.ReceiptTypeRead && evt.Type != types.ReceiptTypeReadSelf {
+			return
+		}
+		var newest int64
+		for _, id := range evt.MessageIDs {
+			if m, err := w.store.GetMessage(chatJID, id); err == nil && m.TS > newest {
+				newest = m.TS
+			}
+		}
+		// A receipt for messages this store never saw still means the phone
+		// is caught up past everything stored before it.
+		if newest == 0 {
+			newest = evt.Timestamp.Unix()
+		}
+		if err := w.store.ReadUpTo(chatJID, newest); err != nil {
+			w.log.Warnf("read receipt for %s: %v", chatJID, err)
+			return
+		}
+		w.out.Emit("chats.changed", nil)
 		return
 	}
-	chat := w.canonical(context.Background(), evt.Chat, evt.RecipientAlt).String()
-	var newest int64
+
+	var receipt string
+	switch evt.Type {
+	case types.ReceiptTypeDelivered:
+		receipt = ReceiptDelivered
+	case types.ReceiptTypeRead:
+		receipt = ReceiptRead
+	default:
+		return
+	}
+	ids := make([]string, 0, len(evt.MessageIDs))
 	for _, id := range evt.MessageIDs {
-		if m, err := w.store.GetMessage(chat, id); err == nil && m.TS > newest {
-			newest = m.TS
+		ids = append(ids, string(id))
+	}
+
+	// Group receipts arrive per participant, so keep who read what and when
+	// for the message info menu. Two ticks would additionally need to know
+	// whether every member has read.
+	if chat.Server == types.GroupServer {
+		participant := w.canonical(ctx, evt.Sender, evt.SenderAlt).String()
+		ts := evt.Timestamp.Unix()
+		if ts == 0 {
+			ts = time.Now().Unix()
+		}
+		if err := w.store.SetParticipantReceipt(chatJID, ids, participant, receipt, ts); err != nil {
+			w.log.Warnf("receipt for %s: %v", chatJID, err)
+		}
+		return
+	}
+
+	changed, err := w.store.SetReceipt(chatJID, ids, receipt)
+	if err != nil {
+		w.log.Warnf("receipt for %s: %v", chatJID, err)
+		return
+	}
+	if changed {
+		w.out.Emit("message.receipt", map[string]interface{}{
+			"chat_jid": chatJID,
+			"ids":      ids,
+			"receipt":  receipt,
+		})
+	}
+}
+
+// MessageInfo lists who received or read one of our group messages, with
+// the time each receipt arrived.
+func (w *WA) MessageInfo(ctx context.Context, chatJID, msgID string) ([]ReceiptInfo, error) {
+	chat, err := types.ParseJID(chatJID)
+	if err != nil {
+		return nil, fmt.Errorf("bad jid: %w", err)
+	}
+	if chat.Server != types.GroupServer {
+		return nil, errors.New("message info is only for group chats")
+	}
+	m, err := w.store.GetMessage(chatJID, msgID)
+	if err != nil {
+		return nil, fmt.Errorf("unknown message %s", msgID)
+	}
+	if !m.FromMe {
+		return nil, errors.New("message info is only for your own messages")
+	}
+	receipts, err := w.store.MessageReceipts(chatJID, msgID)
+	if err != nil {
+		return nil, err
+	}
+	for i := range receipts {
+		participant, err := types.ParseJID(receipts[i].JID)
+		if err == nil {
+			receipts[i].Name = w.senderName(ctx, participant, "", false)
+		}
+		if receipts[i].Name == "" {
+			receipts[i].Name = receipts[i].JID
 		}
 	}
-	// A receipt for messages this store never saw still means the phone
-	// is caught up past everything stored before it.
-	if newest == 0 {
-		newest = evt.Timestamp.Unix()
-	}
-	if err := w.store.ReadUpTo(chat, newest); err != nil {
-		w.log.Warnf("read receipt for %s: %v", chat, err)
-		return
-	}
-	w.out.Emit("chats.changed", nil)
+	return receipts, nil
 }
 
 func (w *WA) handleHistorySync(evt *events.HistorySync) {
@@ -698,6 +784,9 @@ func (w *WA) SendText(ctx context.Context, chatJID, text, replyTo string) (Messa
 	m := Message{
 		ID: resp.ID, ChatJID: chatJID, Sender: w.cli.Store.ID.ToNonAD().String(), SenderName: "me",
 		Text: text, TS: resp.Timestamp.Unix(), FromMe: true, QuotedID: replyTo, raw: raw,
+	}
+	if chat.Server != types.GroupServer {
+		m.Receipt = ReceiptSent
 	}
 	_ = w.store.UpsertChat(chatJID, "", chat.Server == types.GroupServer, m.TS)
 	_, _ = w.store.InsertMessage(m)

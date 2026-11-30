@@ -44,6 +44,8 @@ With `mark_read_on_view`, opening a chat reads it, and so does a message that ar
 
 Opening a chat also draws an unread divider where its unread messages start, and jumps there when the unread block is longer than the pane. It stays there while the chat is open, even though the chat is already marked read; reopening the chat drops it, as on the phone.
 
+Messages you send in a 1:1 chat show `✓` once the server has them, `✓✓` once they are delivered, and the same `✓✓` in the `WhatsAppRead` colour once the other person has read them. If they turn read receipts off, the ticks stop at delivered. Groups show no ticks yet: each participant reports separately, so two ticks would need to know whether everyone has read. Instead, `<CR>` on one of your group messages opens `Status`, a floating window listing `Read by` and `Delivered to` with each member and the time their receipt arrived. Members who turned read receipts off only appear under delivered.
+
 ## Highlight groups
 
-`WhatsAppUnread`, `WhatsAppFilter`, `WhatsAppCurrent`, `WhatsAppTime`, `WhatsAppSender`, `WhatsAppMe`, `WhatsAppMedia`, `WhatsAppSeparator`, `WhatsAppUnreadMessages`, `WhatsAppQuote`, `WhatsAppBubble`, `WhatsAppBubbleMe`. Override them after `setup()`.
+`WhatsAppUnread`, `WhatsAppFilter`, `WhatsAppCurrent`, `WhatsAppTime`, `WhatsAppSender`, `WhatsAppMe`, `WhatsAppRead`, `WhatsAppMedia`, `WhatsAppSeparator`, `WhatsAppUnreadMessages`, `WhatsAppQuote`, `WhatsAppBubble`, `WhatsAppBubbleMe`. Override them after `setup()`.

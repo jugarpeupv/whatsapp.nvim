@@ -137,6 +137,15 @@ func dispatch(ctx context.Context, wa *WA, req Request) (interface{}, error) {
 			return nil, err
 		}
 		return wa.ListMessages(p.JID, p.Limit, p.Before)
+	case "message.info":
+		var p struct {
+			JID string `json:"jid"`
+			ID  string `json:"id"`
+		}
+		if err := params(req, &p); err != nil {
+			return nil, err
+		}
+		return wa.MessageInfo(ctx, p.JID, p.ID)
 	case "message.send":
 		var p struct {
 			JID     string `json:"jid"`

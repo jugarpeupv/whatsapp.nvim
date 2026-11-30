@@ -45,6 +45,8 @@ The list of chats is shown on the left. Threads with unread messages are shown i
 
 - `<CR>` opens the chat under the cursor, `i` opens it and starts composing
 - Opening a chat jumps to its first unread message and marks where they start, as on the phone
+- Messages you send show `✓` sent, `✓✓` delivered, and `✓✓` in blue once read, in 1:1 chats
+- In groups, `<CR>` on a message you sent opens `Status`, a floating window with `Read by` and `Delivered to` and when
 - `u` jumps to the next unread chat
 - `f` cycles the filter on the line under the title: all, unread, groups (`<CR>` on that line does the same)
 - Archived chats stay out of the list, as on the phone: `<CR>` on the Archived row at the top opens them, `q` or `<BS>` goes back

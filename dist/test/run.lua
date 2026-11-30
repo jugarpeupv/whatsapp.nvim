@@ -145,6 +145,29 @@ return function()
   end
   check(efoot ~= nil, "bubble marks an edited message beside its time")
 
+  local function own(receipt, id)
+    return { id = id, chat_jid = "g", sender = "me", sender_name = "me", text = id,
+      ts = 1760400000, from_me = true, receipt = receipt }
+  end
+  local function marks_of(msg)
+    local l, _, spans = format.bubbles({ msg }, false, 40)
+    local read = false
+    for _, sp in ipairs(spans) do
+      if sp[4] == "WhatsAppRead" then read = true end
+    end
+    return table.concat(l, "\n"), read
+  end
+  local sent_line = marks_of(own("sent", "s"))
+  check(sent_line:find("✓", 1, true) ~= nil and sent_line:find("✓✓", 1, true) == nil,
+    "sent message shows one tick")
+  local delivered_line = marks_of(own("delivered", "d"))
+  check(delivered_line:find("✓✓", 1, true) ~= nil, "delivered message shows two ticks")
+  local read_line, read_hl = marks_of(own("read", "r"))
+  check(read_line:find("✓✓", 1, true) ~= nil and read_hl,
+    "read message shows two ticks in the read colour")
+  local line_read = table.concat(format.conversation({ own("read", "r2") }, false), "\n")
+  check(line_read:find("✓✓", 1, true) ~= nil, "lines layout shows read ticks")
+
   -- Now the real UI against the fake bridge.
   local wa = require("whatsapp")
   wa.setup({ bin = root .. "/test/fake-bridge.sh", store = vim.fn.tempname(), notify = false, layout = "lines" })
@@ -426,6 +449,14 @@ return function()
     return l:find("pushed live", 1, true) ~= nil
   end), "pushed message appears in open chat")
 
+  -- A receipt from the other side updates the message already on screen.
+  local receipt_before = table.concat(vim.api.nvim_buf_get_lines(S.bufs.chat, 0, -1, false), "\n")
+  check(receipt_before:find("✓", 1, true) ~= nil, "own message shows a sent tick")
+  events["message.receipt"]({ chat_jid = "111@s.whatsapp.net", ids = { "m2" }, receipt = "read" })
+  chat_ui.render()
+  local receipt_after = table.concat(vim.api.nvim_buf_get_lines(S.bufs.chat, 0, -1, false), "\n")
+  check(receipt_after:find("✓✓", 1, true) ~= nil, "a read receipt shows the two ticks")
+
   -- #25: a message in the open chat while the terminal is in the background
   -- stays unread until focus comes back, as on the phone.
   do
@@ -559,6 +590,53 @@ return function()
   check(vim.api.nvim_get_current_win() == S.wins.chat and chat.media_target().id == "v1", "]m from compose starts at the first media")
   check(vim.fn.maparg("<CR>", "n", false, true).buffer == 1 and vim.fn.maparg("gx", "n", false, true).buffer == 1,
     "chat has buffer-local <CR> and gx")
+
+  -- <CR> on our own group message offers one Status entry; media actions
+  -- stay first when the message has an attachment.
+  local picked
+  local real_select = vim.ui.select
+  vim.ui.select = function(items, opts) picked = { items = items, prompt = opts.prompt } end
+  wa.message_menu({ id = "info", chat_jid = "222@g.us", from_me = true, text = "hi" })
+  vim.ui.select = real_select
+  check(picked.prompt == "Message status" and #picked.items == 1 and picked.items[1][1] == "Status",
+    "our group message offers one Status entry")
+  picked = nil
+  vim.ui.select = function(items, opts) picked = { items = items, prompt = opts.prompt } end
+  wa.message_menu({ id = "info", chat_jid = "222@g.us", from_me = true, text = "", media_type = "image", cached = true })
+  vim.ui.select = real_select
+  check(picked.items[1][1] == "Open  gx" and picked.items[#picked.items][1] == "Status",
+    "media actions stay first in a group message info menu")
+
+  -- Status opens a floating buffer with both sections. A delivered-only
+  -- member has no read_ts in the JSON and must still get a delivery time.
+  local real_request = client.request
+  client.request = function(method, params, cb)
+    if method == "message.info" then
+      cb(nil, {
+        { jid = "a@s.whatsapp.net", name = "Alice", read_ts = 200, delivered_ts = 100 },
+        { jid = "b@s.whatsapp.net", name = "Bob", delivered_ts = 150 },
+      })
+    else
+      return real_request(method, params, cb)
+    end
+  end
+  picked = nil
+  vim.ui.select = function(items, opts) picked = { items = items, prompt = opts.prompt } end
+  wa.message_menu({ id = "info", chat_jid = "222@g.us", from_me = true, text = "hi" })
+  local menu = picked
+  vim.ui.select = real_select
+  local before_win = vim.api.nvim_get_current_win()
+  menu.items[1][2]()
+  client.request = real_request
+  local float = vim.api.nvim_get_current_win()
+  local float_lines = table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(float), 0, -1, false), "\n")
+  check(float ~= before_win and vim.api.nvim_win_get_config(float).relative == "editor"
+    and float_lines:find("Message status", 1, true) ~= nil
+    and float_lines:find("Read by (1)", 1, true) ~= nil and float_lines:find("Alice", 1, true) ~= nil
+    and float_lines:find("Delivered to (1)", 1, true) ~= nil and float_lines:find("Bob", 1, true) ~= nil,
+    "Status opens a float with Read by and Delivered to")
+  check(vim.fn.maparg("q", "n", false, true).buffer == 1, "the status float closes with q")
+  vim.api.nvim_win_close(float, true)
   local tag_line = vim.api.nvim_buf_get_lines(S.bufs.chat, 0, -1, false)
   check(table.concat(tag_line, "\n"):find("[voice 0:03 ⇣]", 1, true) ~= nil, "undownloaded media shows ⇣")
   check(table.concat(tag_line, "\n"):find("[image ✓]", 1, true) ~= nil, "cached media shows ✓")

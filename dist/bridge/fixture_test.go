@@ -285,6 +285,98 @@ func TestFixtureSendsStayLocal(t *testing.T) {
 	}
 }
 
+func TestOtherSideReceiptsMarkOurMessages(t *testing.T) {
+	w, _ := replayFixture(t, syntheticFixture)
+	jid := "447700900105@s.whatsapp.net"
+	m, err := w.SendText(context.Background(), jid, "On my way", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	chat, _ := types.ParseJID(jid)
+	sender, _ := types.ParseJID(jid)
+	deliver := func(kind types.ReceiptType) {
+		w.handleReceipt(&events.Receipt{
+			MessageSource: types.MessageSource{Chat: chat, Sender: sender},
+			MessageIDs:    []types.MessageID{types.MessageID(m.ID)},
+			Type:          kind,
+		})
+	}
+
+	deliver(types.ReceiptTypeDelivered)
+	if got, _ := w.store.GetMessage(jid, m.ID); got.Receipt != ReceiptDelivered {
+		t.Fatalf("delivered receipt: %+v", got)
+	}
+	deliver(types.ReceiptTypeRead)
+	if got, _ := w.store.GetMessage(jid, m.ID); got.Receipt != ReceiptRead {
+		t.Fatalf("read receipt: %+v", got)
+	}
+	deliver(types.ReceiptTypeDelivered)
+	if got, _ := w.store.GetMessage(jid, m.ID); got.Receipt != ReceiptRead {
+		t.Fatalf("late delivery downgraded read: %+v", got)
+	}
+
+	// Group receipts are per participant; leave them for a later change.
+	group := "120363400000000001@g.us"
+	gm, err := w.SendText(context.Background(), group, "hello", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gchat, _ := types.ParseJID(group)
+	w.handleReceipt(&events.Receipt{
+		MessageSource: types.MessageSource{Chat: gchat, Sender: sender},
+		MessageIDs:    []types.MessageID{types.MessageID(gm.ID)},
+		Type:          types.ReceiptTypeRead,
+	})
+	if got, _ := w.store.GetMessage(group, gm.ID); got.Receipt != "" {
+		t.Fatalf("group receipt changed the message: %+v", got)
+	}
+}
+
+func TestGroupMessageInfoListsReaders(t *testing.T) {
+	w, _ := replayFixture(t, syntheticFixture)
+	group := "120363400000000001@g.us"
+	m, err := w.SendText(context.Background(), group, "hello", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gchat, _ := types.ParseJID(group)
+	alice, _ := types.ParseJID("447700900101@s.whatsapp.net")
+	bob, _ := types.ParseJID("447700900102@s.whatsapp.net")
+	receipt := func(who types.JID, kind types.ReceiptType, ts int64) {
+		w.handleReceipt(&events.Receipt{
+			MessageSource: types.MessageSource{Chat: gchat, Sender: who},
+			MessageIDs:    []types.MessageID{types.MessageID(m.ID)},
+			Timestamp:     time.Unix(ts, 0),
+			Type:          kind,
+		})
+	}
+	receipt(alice, types.ReceiptTypeDelivered, 100)
+	receipt(alice, types.ReceiptTypeRead, 200)
+	receipt(bob, types.ReceiptTypeDelivered, 150)
+
+	info, err := w.MessageInfo(context.Background(), group, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(info) != 2 {
+		t.Fatalf("want two members, got %+v", info)
+	}
+	by := map[string]ReceiptInfo{}
+	for _, r := range info {
+		by[r.JID] = r
+	}
+	a := by[alice.String()]
+	if a.ReadTS != 200 || a.DeliveredTS != 100 || a.Name == "" {
+		t.Fatalf("alice read at 200, got %+v", a)
+	}
+	if b := by[bob.String()]; b.DeliveredTS != 150 || b.ReadTS != 0 {
+		t.Fatalf("bob only delivered, got %+v", b)
+	}
+	if _, err := w.MessageInfo(context.Background(), "447700900105@s.whatsapp.net", m.ID); err == nil {
+		t.Fatal("direct chats have no group message info")
+	}
+}
+
 func TestFixtureRejectsMistakesAtLoad(t *testing.T) {
 	cases := map[string]string{
 		"unknown type":    `{"me":{"phone":"447700900000"},"events":[{"type":"nope"}]}`,

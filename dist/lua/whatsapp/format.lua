@@ -101,6 +101,23 @@ local function dw(s)
   return vim.fn.strdisplaywidth(s)
 end
 
+-- Delivery ticks for our own messages, as WhatsApp shows them: one for
+-- sent, two for delivered, and the same two in the read colour once the
+-- other side has read them.
+local function receipt_marks(m)
+  if not m.from_me then
+    return "", false
+  end
+  if m.receipt == "read" then
+    return "✓✓", true
+  elseif m.receipt == "delivered" then
+    return "✓✓", false
+  elseif m.receipt == "sent" then
+    return "✓", false
+  end
+  return "", false
+end
+
 local generic_names = { image = true, audio = true, video = true, sticker = true, document = true }
 
 -- What a reply quotes, as the phone's quote strip shows it: the sender's
@@ -223,8 +240,11 @@ function M.bubbles(messages, is_group, width, image_cols, read_ts)
       unread_row = #lines
     end
     local who = text.fit(text.name(m.from_me and "me" or (m.sender_name ~= "" and m.sender_name or m.sender)), inner_max - 1)
-    -- The phone marks an edited message beside its time.
-    local time = (m.edited and "edited " or "") .. os.date("%H:%M", m.ts)
+    -- The phone marks an edited message beside its time, then the ticks.
+    local edited = m.edited and "edited " or ""
+    local time = os.date("%H:%M", m.ts)
+    local marks, read = receipt_marks(m)
+    local status = edited .. time .. (marks ~= "" and (" " .. marks) or "")
     local body = m.text or ""
     local tag = media_tag(m)
     if tag then
@@ -240,7 +260,7 @@ function M.bubbles(messages, is_group, width, image_cols, read_ts)
     for _, l in ipairs(wrap(body, inner_max)) do
       content[#content + 1] = l
     end
-    local inner = math.min(inner_max, math.max(dw(who) + 2, #time + 2, 8))
+    local inner = math.min(inner_max, math.max(dw(who) + 2, dw(status) + 2, 8))
     for _, l in ipairs(content) do
       inner = math.max(inner, dw(l))
     end
@@ -266,9 +286,13 @@ function M.bubbles(messages, is_group, width, image_cols, read_ts)
         spans[#spans + 1] = { n2 - 1, #indent + #"│ ", #indent + #"│ " + #tag, "WhatsAppMedia" }
       end
     end
-    local foot_prefix = indent .. "╰" .. string.rep("─", inner - #time - 1) .. " "
-    local n3 = add(foot_prefix .. time .. " ─╯", m, bubble, #indent)
-    spans[#spans + 1] = { n3 - 1, #foot_prefix, #foot_prefix + #time, "WhatsAppTime" }
+    local foot_prefix = indent .. "╰" .. string.rep("─", inner - dw(status) - 1) .. " "
+    local n3 = add(foot_prefix .. status .. " ─╯", m, bubble, #indent)
+    spans[#spans + 1] = { n3 - 1, #foot_prefix, #foot_prefix + #edited + #time, "WhatsAppTime" }
+    if marks ~= "" then
+      local from = #foot_prefix + #edited + #time + 1
+      spans[#spans + 1] = { n3 - 1, from, from + #marks, read and "WhatsAppRead" or "WhatsAppTime" }
+    end
   end
   return lines, owners, spans, unread_row
 end
@@ -328,12 +352,14 @@ function M.conversation(messages, is_group, read_ts)
       spans[#spans + 1] = { n - 1, 0, -1, "WhatsAppQuote" }
     end
     local time = os.date("%H:%M", m.ts)
+    local marks, read = receipt_marks(m)
+    local status = time .. (marks ~= "" and (" " .. marks) or "")
     local who = m.from_me and "me" or (m.sender_name ~= "" and m.sender_name or m.sender)
     if not is_group and not m.from_me then
       who = m.sender_name ~= "" and m.sender_name or who
     end
     who = text.name(who)
-    local prefix = time .. " " .. who .. ": "
+    local prefix = status .. " " .. who .. ": "
     local body = m.text or ""
     local tag = media_tag(m)
     if tag then
@@ -344,14 +370,18 @@ function M.conversation(messages, is_group, read_ts)
       if first then
         local n = add(prefix .. part, m)
         spans[#spans + 1] = { n - 1, 0, #time, "WhatsAppTime" }
-        spans[#spans + 1] = { n - 1, #time + 1, #time + 1 + #who + 1, m.from_me and "WhatsAppMe" or "WhatsAppSender" }
+        if marks ~= "" then
+          spans[#spans + 1] = { n - 1, #time + 1, #time + 1 + #marks, read and "WhatsAppRead" or "WhatsAppTime" }
+        end
+        local who_from = #status + 1
+        spans[#spans + 1] = { n - 1, who_from, who_from + #who + 1, m.from_me and "WhatsAppMe" or "WhatsAppSender" }
         if tag then
           spans[#spans + 1] = { n - 1, #prefix, #prefix + #tag, "WhatsAppMedia" }
         end
         first = false
         last = n
       else
-        last = add(string.rep(" ", #prefix) .. part, m)
+        last = add(string.rep(" ", dw(prefix)) .. part, m)
       end
     end
     if m.edited then

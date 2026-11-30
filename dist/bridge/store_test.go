@@ -149,6 +149,77 @@ func TestReadUpToLowersButNeverRaises(t *testing.T) {
 	}
 }
 
+func TestReceiptsMoveForwardOnly(t *testing.T) {
+	s := newTestStore(t)
+	const jid = "a@s.whatsapp.net"
+	_, err := s.InsertMessage(Message{ID: "out", ChatJID: jid, TS: 1, FromMe: true, Receipt: ReceiptSent})
+	must(t, err)
+	_, err = s.InsertMessage(Message{ID: "in", ChatJID: jid, TS: 2})
+	must(t, err)
+
+	changed, err := s.SetReceipt(jid, []string{"out", "in", "missing"}, ReceiptDelivered)
+	must(t, err)
+	if !changed {
+		t.Fatal("a delivered receipt changed nothing")
+	}
+	out, _ := s.GetMessage(jid, "out")
+	if out.Receipt != ReceiptDelivered {
+		t.Fatalf("our message is delivered, got %q", out.Receipt)
+	}
+	in, _ := s.GetMessage(jid, "in")
+	if in.Receipt != "" {
+		t.Fatalf("an incoming message took a receipt: %q", in.Receipt)
+	}
+
+	changed, err = s.SetReceipt(jid, []string{"out"}, ReceiptRead)
+	must(t, err)
+	if !changed {
+		t.Fatal("a read receipt changed nothing")
+	}
+	changed, err = s.SetReceipt(jid, []string{"out"}, ReceiptDelivered)
+	must(t, err)
+	if changed {
+		t.Fatal("a late delivered receipt downgraded read")
+	}
+	if out, _ = s.GetMessage(jid, "out"); out.Receipt != ReceiptRead {
+		t.Fatalf("our message stays read, got %q", out.Receipt)
+	}
+}
+
+func TestGroupReceiptsKeepEveryParticipant(t *testing.T) {
+	s := newTestStore(t)
+	const jid = "g@g.us"
+	_, err := s.InsertMessage(Message{ID: "out", ChatJID: jid, TS: 1, FromMe: true})
+	must(t, err)
+	_, err = s.InsertMessage(Message{ID: "in", ChatJID: jid, TS: 2})
+	must(t, err)
+
+	must(t, s.SetParticipantReceipt(jid, []string{"out"}, "a@s.whatsapp.net", ReceiptDelivered, 100))
+	must(t, s.SetParticipantReceipt(jid, []string{"out"}, "a@s.whatsapp.net", ReceiptRead, 200))
+	must(t, s.SetParticipantReceipt(jid, []string{"out"}, "b@s.whatsapp.net", ReceiptDelivered, 150))
+	// An incoming message cannot collect a read by.
+	must(t, s.SetParticipantReceipt(jid, []string{"in"}, "c@s.whatsapp.net", ReceiptRead, 300))
+
+	receipts, err := s.MessageReceipts(jid, "out")
+	must(t, err)
+	if len(receipts) != 2 {
+		t.Fatalf("want two participants, got %+v", receipts)
+	}
+	by := map[string]ReceiptInfo{}
+	for _, r := range receipts {
+		by[r.JID] = r
+	}
+	if a := by["a@s.whatsapp.net"]; a.DeliveredTS != 100 || a.ReadTS != 200 {
+		t.Fatalf("a read keeps its delivery time: %+v", a)
+	}
+	if b := by["b@s.whatsapp.net"]; b.DeliveredTS != 150 || b.ReadTS != 0 {
+		t.Fatalf("b has only delivered: %+v", b)
+	}
+	if got, _ := s.MessageReceipts(jid, "in"); len(got) != 0 {
+		t.Fatalf("incoming message took receipts: %+v", got)
+	}
+}
+
 func TestCapUnreadAtOwnReply(t *testing.T) {
 	s := newTestStore(t)
 	const replied, silent = "a@s.whatsapp.net", "b@s.whatsapp.net"

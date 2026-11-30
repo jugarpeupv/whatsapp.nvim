@@ -7,6 +7,7 @@ local display = require("whatsapp.text")
 
 local M = {}
 local ensure_chat_win
+local ns_status = vim.api.nvim_create_namespace("whatsapp_status")
 
 local function plugin_root()
   local src = debug.getinfo(1, "S").source:sub(2)
@@ -45,6 +46,7 @@ local function define_highlights()
   hl("WhatsAppTime", { link = "Comment" })
   hl("WhatsAppSender", { link = "Identifier" })
   hl("WhatsAppMe", { link = "String" })
+  hl("WhatsAppRead", { fg = "#53bdeb" })
   -- Underlined like a link: the tag responds to keys.
   local special = vim.api.nvim_get_hl(0, { name = "Special", link = false })
   hl("WhatsAppMedia", { fg = special.fg, underline = true })
@@ -305,6 +307,20 @@ local function wire_events()
       chat.render()
     end
     M.refresh_chats_soon()
+  end)
+  client.on("message.receipt", function(d)
+    local ids = {}
+    for _, id in ipairs(d.ids or {}) do
+      ids[id] = true
+    end
+    for _, m in ipairs(S.messages[d.chat_jid] or {}) do
+      if ids[m.id] then
+        m.receipt = d.receipt
+      end
+    end
+    if S.current == d.chat_jid and S.layout_valid() then
+      chat.render()
+    end
   end)
   client.on("fatal", function(d)
     S.fatal = d.error
@@ -726,13 +742,7 @@ function M.next_media(dir)
   notify("no more media")
 end
 
--- <CR> on media: one menu, so the only thing to learn is that <CR> acts on
--- the attachment. The target is the media under the cursor, else the
--- newest in the chat.
-function M.media_menu(m)
-  if not m then
-    return
-  end
+local function media_items(m)
   local items = {}
   local images = require("whatsapp.ui.images")
   -- Zoom first, so <CR><CR> on a picture is the quick look.
@@ -761,8 +771,139 @@ function M.media_menu(m)
     items[#items + 1] = { "Next media  ]m", function() M.next_media(1) end }
     items[#items + 1] = { "Previous media  [m", function() M.next_media(-1) end }
   end
-  vim.ui.select(items, {
+  return items
+end
+
+-- <CR> on media: one menu, so the only thing to learn is that <CR> acts on
+-- the attachment. The target is the media under the cursor, else the
+-- newest in the chat.
+function M.media_menu(m)
+  if not m then
+    return
+  end
+  vim.ui.select(media_items(m), {
     prompt = (m.media_type or "media") .. (m.filename and m.filename ~= "" and (" " .. m.filename) or ""),
+    format_item = function(item) return item[1] end,
+  }, function(item)
+    if item then
+      item[2]()
+    end
+  end)
+end
+
+local function receipt_time(ts)
+  if os.date("%Y-%m-%d", ts) == os.date("%Y-%m-%d") then
+    return os.date("%H:%M", ts)
+  end
+  return os.date("%d %b %H:%M", ts)
+end
+
+local function status_rows(rows, lines, spans)
+  if #rows == 0 then
+    lines[#lines + 1] = "  nobody yet"
+    spans[#spans + 1] = { #lines - 1, 0, -1, "Comment" }
+    return
+  end
+  local name_w = 0
+  for _, r in ipairs(rows) do
+    name_w = math.max(name_w, vim.fn.strdisplaywidth(r.name))
+  end
+  for _, r in ipairs(rows) do
+    local time = receipt_time(r.ts)
+    local pad = string.rep(" ", math.max(1, name_w - vim.fn.strdisplaywidth(r.name) + 2))
+    local prefix = "  " .. r.name .. pad
+    lines[#lines + 1] = prefix .. time
+    spans[#spans + 1] = { #lines - 1, #prefix, #prefix + #time, "WhatsAppTime" }
+  end
+end
+
+local function show_status(m)
+  client.request("message.info", { jid = m.chat_jid, id = m.id }, function(err, receipts)
+    if err then
+      notify("message status: " .. err, vim.log.levels.ERROR)
+      return
+    end
+    local read, delivered = {}, {}
+    for _, r in ipairs(receipts or {}) do
+      local name = display.name((r.name and r.name ~= "" and r.name) or r.jid)
+      local read_ts = r.read_ts or 0
+      local delivered_ts = r.delivered_ts or 0
+      if read_ts > 0 then
+        read[#read + 1] = { name = name, ts = read_ts }
+      elseif delivered_ts > 0 then
+        delivered[#delivered + 1] = { name = name, ts = delivered_ts }
+      end
+    end
+    table.sort(read, function(a, b) return a.name < b.name end)
+    table.sort(delivered, function(a, b) return a.name < b.name end)
+
+    local lines, spans = {}, {}
+    lines[#lines + 1] = "Message status"
+    spans[#spans + 1] = { #lines - 1, 0, -1, "Title" }
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "Read by (" .. #read .. ")"
+    spans[#spans + 1] = { #lines - 1, 0, -1, "WhatsAppFilter" }
+    status_rows(read, lines, spans)
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "Delivered to (" .. #delivered .. ")"
+    spans[#spans + 1] = { #lines - 1, 0, -1, "WhatsAppFilter" }
+    status_rows(delivered, lines, spans)
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "q close"
+    spans[#spans + 1] = { #lines - 1, 0, 1, "Special" }
+    spans[#spans + 1] = { #lines - 1, 1, #"q close", "Comment" }
+
+    local maxw = 20
+    for _, l in ipairs(lines) do
+      maxw = math.max(maxw, vim.fn.strdisplaywidth(l))
+    end
+    local width = math.min(maxw + 2, math.max(1, vim.o.columns - 4))
+    local height = math.min(#lines, math.max(1, vim.o.lines - 4))
+    local buf = vim.api.nvim_create_buf(false, true)
+    vim.bo[buf].buftype = "nofile"
+    vim.bo[buf].bufhidden = "wipe"
+    vim.bo[buf].swapfile = false
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+    vim.bo[buf].modifiable = false
+    for _, sp in ipairs(spans) do
+      local opts
+      if sp[3] == -1 then
+        opts = { line_hl_group = sp[4] }
+      else
+        opts = { end_col = math.min(sp[3], #lines[sp[1] + 1]), hl_group = sp[4] }
+      end
+      vim.api.nvim_buf_set_extmark(buf, ns_status, sp[1], sp[2], opts)
+    end
+    local win = vim.api.nvim_open_win(buf, true, {
+      relative = "editor",
+      style = "minimal",
+      border = "rounded",
+      width = width,
+      height = height,
+      row = math.max(0, math.floor((vim.o.lines - height - 2) / 2)),
+      col = math.max(0, math.floor((vim.o.columns - width - 2) / 2)),
+    })
+    vim.wo[win].wrap = false
+    vim.wo[win].cursorline = false
+    local function close()
+      if vim.api.nvim_win_is_valid(win) then
+        vim.api.nvim_win_close(win, true)
+      end
+    end
+    for _, key in ipairs({ "q", "<Esc>", "<CR>" }) do
+      vim.keymap.set("n", key, close, { buffer = buf, nowait = true, silent = true })
+    end
+  end)
+end
+
+-- <CR> on our own group message: message status, plus the media menu when
+-- it carries an attachment. Media actions stay first so <CR><CR> keeps
+-- working.
+function M.message_menu(m)
+  local items = (m.media_type and m.media_type ~= "") and media_items(m) or {}
+  items[#items + 1] = { "Status", function() show_status(m) end }
+  vim.ui.select(items, {
+    prompt = "Message status",
     format_item = function(item) return item[1] end,
   }, function(item)
     if item then

@@ -26,6 +26,23 @@ type Chat struct {
 	membersName string // a group without a subject, named after its members; see displayName
 }
 
+// Delivery state of a message we sent. Empty means the status is unknown:
+// either the row predates receipts, or it came from history, which carries
+// no receipts.
+const (
+	ReceiptSent      = "sent"
+	ReceiptDelivered = "delivered"
+	ReceiptRead      = "read"
+)
+
+// ReceiptInfo is one group member's delivery or read of one of our messages.
+type ReceiptInfo struct {
+	JID         string `json:"jid"`
+	Name        string `json:"name,omitempty"`
+	DeliveredTS int64  `json:"delivered_ts,omitempty"`
+	ReadTS      int64  `json:"read_ts,omitempty"`
+}
+
 // Message is one row of a conversation as the editor sees it.
 type Message struct {
 	ID         string `json:"id"`
@@ -48,6 +65,7 @@ type Message struct {
 	Waveform       []int  `json:"waveform,omitempty"`
 	Cached         bool   `json:"cached,omitempty"`
 	Edited         bool   `json:"edited,omitempty"`
+	Receipt        string `json:"receipt,omitempty"`
 	raw            []byte
 }
 
@@ -83,9 +101,19 @@ CREATE TABLE IF NOT EXISTS messages (
 	quoted_id TEXT NOT NULL DEFAULT '',
 	raw BLOB,
 	edited INTEGER NOT NULL DEFAULT 0,
+	receipt TEXT NOT NULL DEFAULT '',
 	PRIMARY KEY (id, chat_jid)
 );
 CREATE INDEX IF NOT EXISTS messages_chat_ts ON messages(chat_jid, ts);
+CREATE TABLE IF NOT EXISTS message_receipts (
+	message_id TEXT NOT NULL,
+	chat_jid TEXT NOT NULL,
+	participant TEXT NOT NULL,
+	delivered_ts INTEGER NOT NULL DEFAULT 0,
+	read_ts INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (message_id, chat_jid, participant)
+);
+CREATE INDEX IF NOT EXISTS message_receipts_message ON message_receipts(chat_jid, message_id);
 `
 
 func OpenStore(path string) (*Store, error) {
@@ -128,6 +156,10 @@ func OpenStore(path string) (*Store, error) {
 		return nil, fmt.Errorf("migrate chats: %w", err)
 	}
 	if _, err := addColumn(db, "messages", "edited", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate messages: %w", err)
+	}
+	if _, err := addColumn(db, "messages", "receipt", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate messages: %w", err)
 	}
@@ -209,15 +241,117 @@ func (s *Store) UpsertChat(jid, name string, isGroup bool, ts int64) error {
 func (s *Store) InsertMessage(m Message) (bool, error) {
 	res, err := s.db.Exec(`
 		INSERT OR IGNORE INTO messages
-			(id, chat_jid, sender, sender_name, text, ts, from_me, media_type, filename, quoted_id, raw)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			(id, chat_jid, sender, sender_name, text, ts, from_me, media_type, filename, quoted_id, raw, receipt)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		m.ID, m.ChatJID, m.Sender, m.SenderName, m.Text, m.TS, boolInt(m.FromMe),
-		m.MediaType, m.Filename, m.QuotedID, m.raw)
+		m.MediaType, m.Filename, m.QuotedID, m.raw, m.Receipt)
 	if err != nil {
 		return false, err
 	}
 	n, _ := res.RowsAffected()
 	return n > 0, nil
+}
+
+// SetReceipt moves our messages forward to delivered or read. Receipts can
+// arrive out of order; a late delivered must not erase an earlier read.
+func (s *Store) SetReceipt(jid string, ids []string, receipt string) (bool, error) {
+	rank := receiptRank(receipt)
+	if rank < 0 || len(ids) == 0 {
+		return false, nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	changed := false
+	for _, id := range ids {
+		res, err := tx.Exec(`
+			UPDATE messages SET receipt = ?
+			WHERE chat_jid = ? AND id = ? AND from_me = 1
+			AND CASE receipt WHEN 'read' THEN 2 WHEN 'delivered' THEN 1 WHEN 'sent' THEN 0 ELSE -1 END < ?`,
+			receipt, jid, id, rank)
+		if err != nil {
+			return false, err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			changed = true
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return changed, nil
+}
+
+func receiptRank(receipt string) int {
+	switch receipt {
+	case ReceiptSent:
+		return 0
+	case ReceiptDelivered:
+		return 1
+	case ReceiptRead:
+		return 2
+	}
+	return -1
+}
+
+// SetParticipantReceipt records that a group member received or read our
+// message. Each timestamp only moves forward, because receipts can arrive
+// out of order. Messages not sent by us are ignored.
+func (s *Store) SetParticipantReceipt(jid string, ids []string, participant, receipt string, ts int64) error {
+	if participant == "" || ts <= 0 {
+		return nil
+	}
+	var delivered, read int64
+	switch receipt {
+	case ReceiptDelivered:
+		delivered = ts
+	case ReceiptRead:
+		read = ts
+	default:
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, id := range ids {
+		if _, err := tx.Exec(`
+			INSERT INTO message_receipts (message_id, chat_jid, participant, delivered_ts, read_ts)
+			SELECT ?, ?, ?, ?, ?
+			WHERE EXISTS (SELECT 1 FROM messages WHERE id = ? AND chat_jid = ? AND from_me = 1)
+			ON CONFLICT(message_id, chat_jid, participant) DO UPDATE SET
+				delivered_ts = MAX(message_receipts.delivered_ts, excluded.delivered_ts),
+				read_ts = MAX(message_receipts.read_ts, excluded.read_ts)`,
+			id, jid, participant, delivered, read, id, jid); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// MessageReceipts lists the group members who received or read one of our
+// messages, newest read first.
+func (s *Store) MessageReceipts(jid, id string) ([]ReceiptInfo, error) {
+	rows, err := s.db.Query(`
+		SELECT participant, delivered_ts, read_ts FROM message_receipts
+		WHERE chat_jid = ? AND message_id = ? AND (delivered_ts > 0 OR read_ts > 0)
+		ORDER BY read_ts DESC, delivered_ts DESC, participant`, jid, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []ReceiptInfo{}
+	for rows.Next() {
+		var r ReceiptInfo
+		if err := rows.Scan(&r.JID, &r.DeliveredTS, &r.ReadTS); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
 
 // RenameChat sets a display name and fixes sender names on stored messages
@@ -293,7 +427,7 @@ func (s *Store) UnnamedChats() ([]Chat, error) {
 // Reset drops cached chats and messages, used on logout so a later pair
 // starts from the new account's history sync.
 func (s *Store) Reset() error {
-	_, err := s.db.Exec(`DELETE FROM messages; DELETE FROM chats;`)
+	_, err := s.db.Exec(`DELETE FROM message_receipts; DELETE FROM messages; DELETE FROM chats;`)
 	return err
 }
 
@@ -456,7 +590,7 @@ func (s *Store) ListMessages(jid string, limit int, beforeTS int64) ([]Message, 
 	}
 	rows, err := s.db.Query(`
 		SELECT m.id, m.chat_jid, m.sender, m.sender_name, m.text, m.ts, m.from_me, m.media_type, m.filename, m.quoted_id,
-			COALESCE((SELECT q.text FROM messages q WHERE q.id = m.quoted_id AND q.chat_jid = m.chat_jid), ''), m.raw, m.edited
+			COALESCE((SELECT q.text FROM messages q WHERE q.id = m.quoted_id AND q.chat_jid = m.chat_jid), ''), m.raw, m.edited, m.receipt
 		FROM messages m
 		WHERE m.chat_jid = ? AND m.ts < ?
 		ORDER BY m.ts DESC LIMIT ?`, jid, beforeTS, limit)
@@ -469,7 +603,7 @@ func (s *Store) ListMessages(jid string, limit int, beforeTS int64) ([]Message, 
 		var m Message
 		var fromMe, edited int
 		if err := rows.Scan(&m.ID, &m.ChatJID, &m.Sender, &m.SenderName, &m.Text, &m.TS, &fromMe,
-			&m.MediaType, &m.Filename, &m.QuotedID, &m.QuotedText, &m.raw, &edited); err != nil {
+			&m.MediaType, &m.Filename, &m.QuotedID, &m.QuotedText, &m.raw, &edited, &m.Receipt); err != nil {
 			return nil, err
 		}
 		m.FromMe = fromMe == 1
@@ -492,10 +626,10 @@ func (s *Store) GetMessage(jid, id string) (Message, error) {
 	var m Message
 	var fromMe, edited int
 	err := s.db.QueryRow(`
-		SELECT id, chat_jid, sender, sender_name, text, ts, from_me, media_type, filename, quoted_id, raw, edited
+		SELECT id, chat_jid, sender, sender_name, text, ts, from_me, media_type, filename, quoted_id, raw, edited, receipt
 		FROM messages WHERE chat_jid = ? AND id = ?`, jid, id).
 		Scan(&m.ID, &m.ChatJID, &m.Sender, &m.SenderName, &m.Text, &m.TS, &fromMe,
-			&m.MediaType, &m.Filename, &m.QuotedID, &m.raw, &edited)
+			&m.MediaType, &m.Filename, &m.QuotedID, &m.raw, &edited, &m.Receipt)
 	m.FromMe = fromMe == 1
 	m.Edited = edited == 1
 	return m, err
@@ -540,7 +674,8 @@ func (s *Store) SetMessageContent(jid, id, text, mediaType, filename string) err
 }
 
 func (s *Store) DeleteMessage(jid, id string) error {
-	_, err := s.db.Exec(`DELETE FROM messages WHERE chat_jid = ? AND id = ?`, jid, id)
+	_, err := s.db.Exec(`DELETE FROM message_receipts WHERE chat_jid = ? AND message_id = ?; DELETE FROM messages WHERE chat_jid = ? AND id = ?`,
+		jid, id, jid, id)
 	return err
 }
 

@@ -29,7 +29,7 @@ local keys = {
     { "i a o", "compose" },
     { "R", "reply to message under cursor" },
     { "r", "react to message under cursor" },
-    { "<CR>", "media menu: download, open, copy path" },
+    { "<CR>", "status (groups) / media menu" },
     { "gx", "open link under cursor, else media (asks first)" },
     { "]m [m", "next / previous media" },
     { "K", "load older messages" },
