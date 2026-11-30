@@ -237,7 +237,11 @@ function M.render()
   end
   if S.filter == "all" and archived > 0 then
     local count = tostring(archived)
-    table.insert(lines, 2, "  " .. string.format("%-" .. math.max(4, width - 3 - #count) .. "s", "Archived") .. " " .. count)
+    local label = "Archived"
+    -- LuaJIT's string.format rejects field widths over 99, and the pane can
+    -- be wider than that, so pad by hand.
+    local pad = math.max(4, width - 3 - #count)
+    table.insert(lines, 2, "  " .. label .. string.rep(" ", math.max(0, pad - #label)) .. " " .. count)
     table.insert(jids, 2, false)
     table.insert(unread, 2, false)
     archived_row = 2

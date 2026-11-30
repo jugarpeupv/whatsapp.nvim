@@ -42,6 +42,8 @@ tmux must run on the same machine as Neovim. With tmux on your local machine and
 
 With `mark_read_on_view`, opening a chat reads it, and so does a message that arrives in the open chat while the terminal has focus. A message that arrives while you are in another terminal, tmux window or tab stays unread until you come back, as it would on the phone with WhatsApp in the background. This relies on the terminal reporting focus; inside tmux that needs `set -g focus-events on`. Without focus reports, the plugin treats the terminal as always focused.
 
+Opening a chat also draws an unread divider where its unread messages start, and jumps there when the unread block is longer than the pane. It stays there while the chat is open, even though the chat is already marked read; reopening the chat drops it, as on the phone.
+
 ## Highlight groups
 
-`WhatsAppUnread`, `WhatsAppFilter`, `WhatsAppCurrent`, `WhatsAppTime`, `WhatsAppSender`, `WhatsAppMe`, `WhatsAppMedia`, `WhatsAppSeparator`, `WhatsAppQuote`, `WhatsAppBubble`, `WhatsAppBubbleMe`. Override them after `setup()`.
+`WhatsAppUnread`, `WhatsAppFilter`, `WhatsAppCurrent`, `WhatsAppTime`, `WhatsAppSender`, `WhatsAppMe`, `WhatsAppMedia`, `WhatsAppSeparator`, `WhatsAppUnreadMessages`, `WhatsAppQuote`, `WhatsAppBubble`, `WhatsAppBubbleMe`. Override them after `setup()`.

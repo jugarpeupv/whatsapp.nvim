@@ -353,7 +353,7 @@ function M.render(opts)
   local bubble_inner_max = math.max(24, math.floor(width * 0.7)) - 4
   -- A picture never takes more than half the pane, whatever the option.
   local image_rows = math.max(1, math.floor(height / 2))
-  local lines, owners, spans
+  local lines, owners, spans, unread_row
   -- A pending QR code takes the pane over even with a chat open: you can
   -- only be pairing because there is no session to read from anyway.
   if S.help then
@@ -371,11 +371,12 @@ function M.render(opts)
       vim.wo[S.wins.chat].wrap = S.qr == nil
     end
   elseif S.opts.layout == "bubbles" then
-    lines, owners, spans = format.bubbles(msgs, chat and chat.is_group, width, function(m)
+    lines, owners, spans, unread_row = format.bubbles(msgs, chat and chat.is_group, width, function(m)
       return images.size(m, bubble_inner_max, image_rows)
-    end)
+    end, S.read_mark and S.read_mark.jid == S.current and S.read_mark.ts or nil)
   else
-    lines, owners, spans = format.conversation(msgs, chat and chat.is_group)
+    lines, owners, spans, unread_row = format.conversation(msgs, chat and chat.is_group,
+      S.read_mark and S.read_mark.jid == S.current and S.read_mark.ts or nil)
   end
   if #lines == 0 then
     local text = "no messages yet · i to write"
@@ -485,6 +486,27 @@ function M.render(opts)
         -- Help, picture, splash and QR code read from the top.
         vim.api.nvim_win_set_cursor(0, { 1, 0 })
         vim.cmd("normal! zt")
+      elseif opts and opts.mark and unread_row then
+        -- Opening a chat lands on its first unread message, as the phone
+        -- does. Put the divider at the top, unless the unread block is
+        -- shorter than the pane: then the bottom already shows it and the
+        -- view should not leave empty rows below.
+        local height = vim.api.nvim_win_get_height(0)
+        if #lines - unread_row + 1 >= height then
+          vim.api.nvim_win_set_cursor(0, { unread_row, 0 })
+          vim.cmd("normal! zt")
+          local target = unread_row
+          for i = unread_row + 1, #lines do
+            if owners[i] then
+              target = i
+              break
+            end
+          end
+          vim.api.nvim_win_set_cursor(0, { target, 0 })
+        else
+          vim.api.nvim_win_set_cursor(0, { #lines, 0 })
+          vim.cmd("normal! zb")
+        end
       elseif follow then
         vim.api.nvim_win_set_cursor(0, { #lines, 0 })
         vim.cmd("normal! zb")

@@ -123,18 +123,29 @@ func TestReadUpToLowersButNeverRaises(t *testing.T) {
 		must(t, err)
 	}
 	must(t, s.SetUnread(jid, 3))
+	c, _ := s.GetChat(jid)
+	if c.Unread != 3 || c.ReadTS != 0 {
+		t.Fatalf("want 3 unread with the mark before the first message, got %+v", c)
+	}
 
 	must(t, s.ReadUpTo(jid, 200))
-	if c, _ := s.GetChat(jid); c.Unread != 1 {
-		t.Fatalf("want 1 unread after reading up to 200, got %d", c.Unread)
+	c, _ = s.GetChat(jid)
+	if c.Unread != 1 || c.ReadTS != 200 {
+		t.Fatalf("want 1 unread and the mark at 200 after reading up to 200, got %+v", c)
 	}
 	must(t, s.ReadUpTo(jid, 0))
-	if c, _ := s.GetChat(jid); c.Unread != 1 {
-		t.Fatalf("an older receipt raised the count to %d", c.Unread)
+	c, _ = s.GetChat(jid)
+	if c.Unread != 1 || c.ReadTS != 200 {
+		t.Fatalf("an older receipt changed the count or mark: %+v", c)
 	}
 	must(t, s.ReadUpTo(jid, 300))
-	if c, _ := s.GetChat(jid); c.Unread != 0 {
-		t.Fatalf("want 0 unread after reading everything, got %d", c.Unread)
+	c, _ = s.GetChat(jid)
+	if c.Unread != 0 || c.ReadTS != 300 {
+		t.Fatalf("want 0 unread and the mark at 300 after reading everything, got %+v", c)
+	}
+	must(t, s.ClearUnread(jid))
+	if c, _ = s.GetChat(jid); c.ReadTS != 300 {
+		t.Fatalf("clearing a read chat kept the mark at 300, got %+v", c)
 	}
 }
 
@@ -157,8 +168,9 @@ func TestCapUnreadAtOwnReply(t *testing.T) {
 	must(t, s.SetUnread(silent, 5))
 
 	must(t, s.CapUnreadAtOwnReply())
-	if c, _ := s.GetChat(replied); c.Unread != 1 {
-		t.Fatalf("want 1 unread after the reply, got %d", c.Unread)
+	c, _ := s.GetChat(replied)
+	if c.Unread != 1 || c.ReadTS != 200 {
+		t.Fatalf("want 1 unread and the mark at the reply, got %+v", c)
 	}
 	// Nothing sent from this account, so nothing says the count is wrong.
 	if c, _ := s.GetChat(silent); c.Unread != 5 {
@@ -202,6 +214,44 @@ func TestOldStoreGainsArchivedColumnOnce(t *testing.T) {
 	defer s.Close()
 	if s.ArchiveUnknown {
 		t.Error("the second open finds the column and asks nothing")
+	}
+}
+
+func TestOldStoreGainsReadMark(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, err := sql.Open("sqlite3", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The tables as bridges before the read mark created them.
+	if _, err := db.Exec(`
+		CREATE TABLE chats (jid TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '',
+			is_group INTEGER NOT NULL DEFAULT 0, last_ts INTEGER NOT NULL DEFAULT 0,
+			unread INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0);
+		CREATE TABLE messages (id TEXT NOT NULL, chat_jid TEXT NOT NULL, sender TEXT NOT NULL DEFAULT '',
+			sender_name TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '', ts INTEGER NOT NULL,
+			from_me INTEGER NOT NULL DEFAULT 0, media_type TEXT NOT NULL DEFAULT '',
+			filename TEXT NOT NULL DEFAULT '', quoted_id TEXT NOT NULL DEFAULT '', raw BLOB,
+			edited INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (id, chat_jid));
+		INSERT INTO chats (jid, name, last_ts, unread) VALUES ('1@s.whatsapp.net', 'Ada', 300, 2);
+		INSERT INTO messages (id, chat_jid, text, ts) VALUES
+			('a', '1@s.whatsapp.net', 'one', 100),
+			('b', '1@s.whatsapp.net', 'two', 200),
+			('c', '1@s.whatsapp.net', 'three', 300);
+	`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	s, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	// Two of the three messages are unread, so the mark goes before the
+	// second one.
+	if c, _ := s.GetChat("1@s.whatsapp.net"); c.ReadTS != 100 || c.Unread != 2 {
+		t.Fatalf("backfilled read mark: %+v", c)
 	}
 }
 

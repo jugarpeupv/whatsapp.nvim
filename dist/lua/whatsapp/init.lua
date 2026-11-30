@@ -6,6 +6,7 @@ local compose = require("whatsapp.ui.compose")
 local display = require("whatsapp.text")
 
 local M = {}
+local ensure_chat_win
 
 local function plugin_root()
   local src = debug.getinfo(1, "S").source:sub(2)
@@ -49,6 +50,10 @@ local function define_highlights()
   hl("WhatsAppMedia", { fg = special.fg, underline = true })
   hl("WhatsAppLink", { link = "Underlined" })
   hl("WhatsAppSeparator", { link = "Comment" })
+  -- The phone tints the unread divider green. String is the colourscheme's
+  -- green, and bold separates it from the day separators.
+  local string_hl = vim.api.nvim_get_hl(0, { name = "String", link = false })
+  hl("WhatsAppUnreadMessages", { fg = string_hl.fg, bold = true })
   hl("WhatsAppQuote", { link = "Comment" })
   hl("WhatsAppBubble", { link = "Normal" })
   hl("WhatsAppBubbleMe", { link = "DiffAdd" })
@@ -452,12 +457,22 @@ function M.open_chat(jid)
   if S.current ~= jid then
     stop_typing()
   end
+  local c = S.chat_by_jid[jid]
+  -- Opening a chat reads it, but the divider stays where the unread block
+  -- started for as long as the chat is open, as on the phone. A refresh of
+  -- the chat already open keeps its mark; coming back to new unread
+  -- messages moves it.
+  local landing = S.current ~= jid or S.unseen == jid
+  if landing then
+    S.read_mark = c and c.unread > 0 and { jid = jid, ts = c.read_ts or 0 } or nil
+  end
   S.current = jid
   S.unseen = nil
   set_presence(true)
+  ensure_chat_win()
   M.ensure_compose()
   -- Drop the previous chat's view immediately, even if loading this one is slow.
-  chat.render()
+  chat.render({ mark = landing and S.read_mark and S.read_mark.jid == jid })
   list.render()
   client.request("messages.list", { jid = jid, limit = S.opts.page_size }, function(err, msgs)
     if err then
@@ -477,12 +492,11 @@ function M.open_chat(jid)
     end
     S.messages[jid] = msgs
     if S.current == jid then
-      chat.render()
+      chat.render({ mark = landing and S.read_mark and S.read_mark.jid == jid })
       list.render()
       compose.update_winbar()
     end
   end)
-  local c = S.chat_by_jid[jid]
   if S.opts.mark_read_on_view and c and c.unread > 0 then
     c.unread = 0
     client.request("chat.read", { jid = jid })
@@ -792,6 +806,20 @@ local function apply_win_opts(name)
   end
 end
 
+-- <C-w>o leaves one pane, but opening a chat needs the conversation pane.
+-- Put it back beside the list instead of loading the chat out of sight.
+ensure_chat_win = function()
+  if S.win_valid("chat") or not S.win_valid("list") then
+    return
+  end
+  S.wins.chat = vim.api.nvim_open_win(chat.ensure_buf(), false, {
+    split = "right",
+    win = S.wins.list,
+  })
+  vim.api.nvim_win_set_width(S.wins.list, S.opts.list_width)
+  apply_win_opts("chat")
+end
+
 -- The compose pane only exists once a chat is open; nothing to write to
 -- before that.
 function M.ensure_compose()
@@ -837,9 +865,16 @@ local function catch_up(focus)
   if focus and S.current then
     set_presence(true)
   end
+  local landed = false
   if S.unseen and S.unseen == S.current and S.focused then
     S.unseen = nil
     local c = S.chat_by_jid[S.current]
+    -- Messages landed while the chat was off screen; mark where they start
+    -- before reading them, so the divider stays for this visit.
+    if c then
+      S.read_mark = { jid = S.current, ts = c.read_ts or 0 }
+      landed = true
+    end
     if S.opts.mark_read_on_view then
       -- The list may not have caught up with the unread count yet, so
       -- unseen decides, not c.unread.
@@ -854,8 +889,8 @@ local function catch_up(focus)
   if S.stale.chats then
     M.refresh_chats()
   end
-  if (focus and S.current) or S.stale.chat then
-    chat.render()
+  if landed or (focus and S.current) or S.stale.chat then
+    chat.render({ mark = landed })
   end
   if S.stale.list then
     list.render()

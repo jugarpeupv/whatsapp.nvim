@@ -81,6 +81,28 @@ return function()
   check(vlines[2]:find("[voice 1:02 ▁█▄▁ ✓]", 1, true) ~= nil, "voice note shows duration, waveform and cached tick: " .. vlines[2])
   check(vlines[3]:find("[video clip.mp4 0:05 ⇣]", 1, true) ~= nil, "video keeps its filename and shows duration")
 
+  local ulines, _, uspans, udiv = format.conversation({
+    { id = "u1", text = "read", ts = 1760390000, from_me = false, sender_name = "Alice", sender = "x" },
+    { id = "u2", text = "unread", ts = 1760390100, from_me = false, sender_name = "Alice", sender = "x" },
+    { id = "u3", text = "still unread", ts = 1760390200, from_me = false, sender_name = "Alice", sender = "x" },
+  }, false, 1760390000)
+  check(ulines[3] == "── Unread messages ──" and udiv == 3, "conversation marks where the unread block starts")
+  check(ulines[4]:find("Alice: unread", 1, true) ~= nil, "the divider sits before the first unread message")
+  local umark
+  for _, sp in ipairs(uspans) do
+    if sp[4] == "WhatsAppUnreadMessages" then umark = sp end
+  end
+  check(umark and umark[1] == 2, "the unread divider has its own highlight")
+  local unmarked = format.conversation({
+    { id = "r1", text = "read", ts = 1760390000, from_me = false, sender_name = "Alice", sender = "x" },
+  }, false, 1760390000)
+  check(not table.concat(unmarked, "\n"):find("Unread messages", 1, true), "no divider when everything is read")
+  local ub, _, _, ubdiv = format.bubbles({
+    { id = "u4", text = "read", ts = 1760390000, from_me = false, sender_name = "Alice", sender = "x" },
+    { id = "u5", text = "unread", ts = 1760390100, from_me = false, sender_name = "Alice", sender = "x" },
+  }, false, 40, nil, 1760390000)
+  check(ubdiv ~= nil and ub[ubdiv]:match("^%s+── Unread messages ──") ~= nil, "bubbles centre the unread divider")
+
   local blines, bowners, bspans = format.bubbles({
     { id = "1", text = "a fairly long message that needs wrapping across lines", ts = 1760390000, from_me = false, sender_name = "Alice", sender = "x" },
     { id = "2", text = "ok", ts = 1760390060, from_me = true, sender_name = "me" },
@@ -246,6 +268,14 @@ return function()
   check(vim.api.nvim_win_get_cursor(S.wins.list)[1] == 2, "a redraw leaves the cursor on the Archived row")
   S.current = nil
   check(list_bar():find("1 unread", 1, true) ~= nil, "winbar unread count leaves archived chats out: " .. list_bar())
+  -- LuaJIT caps string.format field widths at 99; a wide pane used to make
+  -- the Archived row throw instead of rendering.
+  local text_width = S.text_width
+  S.text_width = function() return 165 end
+  local wide_ok, wide_err = pcall(list.render)
+  S.text_width = text_width
+  check(wide_ok, "a list pane wider than 99 columns renders the Archived row: " .. tostring(wide_err))
+  list.render()
   chat_ui.render()
   check(splash_has("2 chats · 1 unread"), "splash counts leave archived chats out")
   S.filter = "groups"
@@ -287,6 +317,9 @@ return function()
   list.render()
   chat_ui.render()
 
+  -- The fake keeps reporting Alice unread on every list; pin the count the
+  -- way an unread chat reaches the editor before opening it.
+  S.chat_by_jid["111@s.whatsapp.net"].unread = 2
   wa.open_chat("111@s.whatsapp.net")
   check(wait_for(function() return S.messages["111@s.whatsapp.net"] ~= nil end), "messages loaded")
   check(vim.api.nvim_win_get_cursor(S.wins.chat)[1] == vim.api.nvim_buf_line_count(S.bufs.chat), "opened chat starts at the bottom")
@@ -301,6 +334,46 @@ return function()
   check(joined:find("Alice: hello", 1, true) ~= nil, "chat shows incoming text")
   check(joined:find("↳ hello", 1, true) ~= nil, "chat shows quoted reply context")
   check(joined:find("me: see you", 1, true) ~= nil, "chat shows own message")
+
+  -- Reading on open keeps the divider at the first unread message, as the
+  -- phone does, rather than dropping it with the count.
+  check(wait_for(function()
+    for _, m in ipairs(S.messages["111@s.whatsapp.net"] or {}) do
+      if m.id == "m3" then return true end
+    end
+  end), "live message arrives after the open chat loads")
+  local marked_text = table.concat(vim.api.nvim_buf_get_lines(S.bufs.chat, 0, -1, false), "\n")
+  check(marked_text:find("── Unread messages ──", 1, true) ~= nil, "the open chat shows where unread messages start")
+  local mark_row
+  for i, l in ipairs(vim.api.nvim_buf_get_lines(S.bufs.chat, 0, -1, false)) do
+    if l:find("Unread messages", 1, true) then mark_row = i - 1 end
+  end
+  local mark_hl = mark_row and vim.api.nvim_buf_get_extmarks(S.bufs.chat, vim.api.nvim_create_namespace("whatsapp_chat"),
+    { mark_row, 0 }, { mark_row, -1 }, { details = true }) or {}
+  check(#mark_hl == 1 and mark_hl[1][4].line_hl_group == "WhatsAppUnreadMessages", "the unread divider uses its own highlight")
+
+  -- A long unread block opens at its start, with the divider at the top of
+  -- the pane, as the phone scrolls to the first unread message.
+  local long_jid = "111@s.whatsapp.net"
+  local saved_msgs, saved_mark = S.messages[long_jid], S.read_mark
+  local long = {}
+  for i = 1, 200 do
+    long[i] = { id = "long" .. i, chat_jid = long_jid, sender = long_jid, sender_name = "Alice",
+      text = "message " .. i, ts = 1760300000 + i * 60, from_me = false }
+  end
+  S.messages[long_jid] = long
+  S.read_mark = { jid = long_jid, ts = long[10].ts }
+  chat_ui.render({ mark = true })
+  local long_mark
+  for i, l in ipairs(vim.api.nvim_buf_get_lines(S.bufs.chat, 0, -1, false)) do
+    if l:find("Unread messages", 1, true) then long_mark = i end
+  end
+  check(long_mark ~= nil and vim.fn.getwininfo(S.wins.chat)[1].topline == long_mark,
+    "a long unread block opens with the divider at the top")
+  check(vim.api.nvim_win_get_cursor(S.wins.chat)[1] == long_mark + 1,
+    "the cursor lands on the first unread message")
+  S.messages[long_jid], S.read_mark = saved_msgs, saved_mark
+  chat_ui.render({ bottom = true })
 
   -- Remote names land in winbar, which evaluates %{} unless escaped.
   local marker = vim.fn.tempname()
@@ -774,6 +847,14 @@ return function()
     "returning to the tab refreshes the list")
   vim.api.nvim_set_current_tabpage(other_tab)
   vim.cmd("tabclose")
+
+  -- <C-w>o closes the chat and compose panes. Opening a chat must bring them
+  -- back, not load the conversation into a hidden buffer.
+  vim.api.nvim_set_current_win(S.wins.list)
+  vim.cmd("only")
+  check(not S.win_valid("chat") and not S.win_valid("compose"), "<C-w>o leaves only the chat list")
+  wa.open_chat("111@s.whatsapp.net")
+  check(S.win_valid("chat") and S.win_valid("compose"), "opening a chat rebuilds the chat and compose panes")
 
   -- logout closes the view, forgets the session and stops the bridge.
   wa.logout()

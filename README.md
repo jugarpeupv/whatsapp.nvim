@@ -44,6 +44,7 @@ Use the `:WhatsApp login` command to connect. On your mobile go to Settings > Li
 The list of chats is shown on the left. Threads with unread messages are shown in bold. There are a few convenient helpers:
 
 - `<CR>` opens the chat under the cursor, `i` opens it and starts composing
+- Opening a chat jumps to its first unread message and marks where they start, as on the phone
 - `u` jumps to the next unread chat
 - `f` cycles the filter on the line under the title: all, unread, groups (`<CR>` on that line does the same)
 - Archived chats stay out of the list, as on the phone: `<CR>` on the Archived row at the top opens them, `q` or `<BS>` goes back

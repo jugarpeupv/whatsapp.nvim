@@ -177,13 +177,22 @@ local function centered(text, width)
   return string.rep(" ", pad) .. text
 end
 
+-- Label between the messages read so far and the first unread one, as the
+-- phone draws it: a line with the words, tinted with the unread highlight.
+local UNREAD = "Unread messages"
+
 -- Bubble layout: each message in a box, incoming on the left, own messages
--- on the right. Returns the same triple as M.conversation.
+-- on the right. Returns lines, owners, spans, and the 1-based row of the
+-- unread divider (nil when there is none).
 -- image_cols(m) may return the width in cells of a picture that will hang
 -- inside m's bubble, so the box is drawn wide enough to frame it.
-function M.bubbles(messages, is_group, width, image_cols)
+-- read_ts, when given, is the newest message read: the unread divider goes
+-- before the first message newer than it.
+function M.bubbles(messages, is_group, width, image_cols, read_ts)
   local lines, owners, spans = {}, {}, {}
   local last_day = nil
+  local marked = false
+  local unread_row
   local max_box = math.max(24, math.floor(width * 0.7))
   local inner_max = max_box - 4
   -- from: first byte of the bubble. Its fill stops at the box so own
@@ -204,6 +213,14 @@ function M.bubbles(messages, is_group, width, image_cols)
       end
       add(centered("── " .. os.date("%a %d %b %Y", m.ts) .. " ──", width), nil, "WhatsAppSeparator")
       last_day = day
+    end
+    if read_ts ~= nil and not marked and m.ts > read_ts then
+      marked = true
+      if #lines > 0 then
+        add("", nil)
+      end
+      add(centered("── " .. UNREAD .. " ──", width), nil, "WhatsAppUnreadMessages")
+      unread_row = #lines
     end
     local who = text.fit(text.name(m.from_me and "me" or (m.sender_name ~= "" and m.sender_name or m.sender)), inner_max - 1)
     -- The phone marks an edited message beside its time.
@@ -253,7 +270,7 @@ function M.bubbles(messages, is_group, width, image_cols)
     local n3 = add(foot_prefix .. time .. " ─╯", m, bubble, #indent)
     spans[#spans + 1] = { n3 - 1, #foot_prefix, #foot_prefix + #time, "WhatsAppTime" }
   end
-  return lines, owners, spans
+  return lines, owners, spans, unread_row
 end
 
 -- Typing indicator as an incoming bubble whose body is one to three dots,
@@ -277,11 +294,15 @@ function M.typing_line(who, frame, media)
   return text.name(who) .. " " .. verb .. string.rep(".", ((frame - 1) % 3) + 1)
 end
 
--- Conversation: returns lines, a message per line (nil for separators), and
--- highlight spans {line, col_start, col_end, group}.
-function M.conversation(messages, is_group)
+-- Conversation: returns lines, a message per line (nil for separators),
+-- highlight spans {line, col_start, col_end, group}, and the 1-based row of
+-- the unread divider (nil when there is none). read_ts, when given, puts
+-- the unread divider before the first message newer than it.
+function M.conversation(messages, is_group, read_ts)
   local lines, owners, spans = {}, {}, {}
   local last_day = nil
+  local marked = false
+  local unread_row
   local function add(text, owner)
     lines[#lines + 1] = text
     owners[#lines] = owner
@@ -294,6 +315,12 @@ function M.conversation(messages, is_group)
       local n = add("── " .. label .. " ──", nil)
       spans[#spans + 1] = { n - 1, 0, -1, "WhatsAppSeparator" }
       last_day = day
+    end
+    if read_ts ~= nil and not marked and m.ts > read_ts then
+      marked = true
+      local n = add("── " .. UNREAD .. " ──", nil)
+      spans[#spans + 1] = { n - 1, 0, -1, "WhatsAppUnreadMessages" }
+      unread_row = n
     end
     local q = M.quote(m)
     if q then
@@ -333,7 +360,7 @@ function M.conversation(messages, is_group)
       spans[#spans + 1] = { last - 1, from, -1, "WhatsAppTime" }
     end
   end
-  return lines, owners, spans
+  return lines, owners, spans, unread_row
 end
 
 -- Web links in message text. Punctuation that ends the sentence stays out,

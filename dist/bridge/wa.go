@@ -580,12 +580,14 @@ func (w *WA) handleHistorySync(evt *events.HistorySync) {
 			_ = w.store.SetArchived(w.canonical(context.Background(), jid, types.EmptyJID).String(), true)
 		}
 		// The phone's unread state only arrives with the sync; without it
-		// every chat looks read until a new message lands.
-		if n := int(conv.GetUnreadCount()); n > 0 || conv.GetMarkedAsUnread() {
-			if n == 0 {
-				n = 1
-			}
-			_ = w.store.SetUnread(w.canonical(context.Background(), jid, types.EmptyJID).String(), n)
+		// every chat looks read until a new message lands. A chat marked
+		// unread by hand counts one but has no unread divider.
+		chat := w.canonical(context.Background(), jid, types.EmptyJID).String()
+		if n := int(conv.GetUnreadCount()); n > 0 {
+			_ = w.store.SetUnread(chat, n)
+			unread++
+		} else if conv.GetMarkedAsUnread() {
+			_ = w.store.MarkUnread(chat)
 			unread++
 		}
 	}
@@ -830,7 +832,7 @@ func (w *WA) withPresence(ctx context.Context, fn func()) {
 // MarkUnread flags a chat unread locally and on the phone, the same as
 // "Mark as unread" in the app.
 func (w *WA) MarkUnread(ctx context.Context, chatJID string) error {
-	if err := w.store.SetUnread(chatJID, 1); err != nil {
+	if err := w.store.MarkUnread(chatJID); err != nil {
 		return err
 	}
 	w.withPresence(ctx, func() { w.sendReadState(ctx, chatJID, false) })

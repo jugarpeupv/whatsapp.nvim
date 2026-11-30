@@ -26,6 +26,7 @@ local M = {
   available = false, -- bridge asked to show this device online
   focused = true,    -- terminal has focus; stays true in terminals that never report it
   unseen = nil,      -- open chat that got messages while off screen, read when it is back
+  read_mark = nil,   -- { jid, ts } newest message read when the open chat was opened or came back
   out_of_sync = {},  -- app state collections waiting on the phone's copy, name -> true
   stale = {},        -- panes ("chat", "list") and data ("chats") skipped while the tab was hidden
 }
@@ -126,6 +127,8 @@ end
 function M.reset_layout()
   M.tab = nil
   M.wins = { list = nil, chat = nil, compose = nil }
+  -- A fresh view reads the chat again, so it must not keep the old divider.
+  M.read_mark = nil
   -- Hidden buffers and per-chat drafts survive closing the tab.
 end
 

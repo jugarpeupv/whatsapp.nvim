@@ -12,11 +12,14 @@ import (
 
 // Chat is one row of the chat list as the editor sees it.
 type Chat struct {
-	JID      string `json:"jid"`
-	Name     string `json:"name"`
-	IsGroup  bool   `json:"is_group"`
-	LastTS   int64  `json:"last_ts"`
-	Unread   int    `json:"unread"`
+	JID     string `json:"jid"`
+	Name    string `json:"name"`
+	IsGroup bool   `json:"is_group"`
+	LastTS  int64  `json:"last_ts"`
+	Unread  int    `json:"unread"`
+	// ReadTS is the timestamp of the newest message read here or on the
+	// phone. The editor puts the unread divider after it.
+	ReadTS   int64  `json:"read_ts"`
 	Archived bool   `json:"archived,omitempty"`
 	LastText string `json:"last_text,omitempty"`
 
@@ -63,6 +66,7 @@ CREATE TABLE IF NOT EXISTS chats (
 	is_group INTEGER NOT NULL DEFAULT 0,
 	last_ts INTEGER NOT NULL DEFAULT 0,
 	unread INTEGER NOT NULL DEFAULT 0,
+	read_ts INTEGER NOT NULL DEFAULT 0,
 	archived INTEGER NOT NULL DEFAULT 0,
 	members_name TEXT NOT NULL DEFAULT ''
 );
@@ -97,6 +101,27 @@ func OpenStore(path string) (*Store, error) {
 	if err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate chats: %w", err)
+	}
+	readAdded, err := addColumn(db, "chats", "read_ts", "INTEGER NOT NULL DEFAULT 0")
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate chats: %w", err)
+	}
+	if readAdded {
+		// Older stores counted unread messages but never recorded where the
+		// block starts, so put the mark before the newest unread incoming
+		// ones. A count larger than the stored history leaves 0, which puts
+		// the divider above the first message the editor has.
+		if _, err := db.Exec(`
+			UPDATE chats SET read_ts = COALESCE((
+				SELECT MAX(m.ts) FROM messages m
+				WHERE m.chat_jid = chats.jid AND m.from_me = 0
+				AND (SELECT COUNT(*) FROM messages n
+					WHERE n.chat_jid = chats.jid AND n.from_me = 0 AND n.ts > m.ts) >= chats.unread
+			), 0) WHERE unread > 0`); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("backfill read marks: %w", err)
+		}
 	}
 	if _, err := addColumn(db, "chats", "members_name", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		db.Close()
@@ -278,7 +303,12 @@ func (s *Store) IncrementUnread(jid string) error {
 }
 
 func (s *Store) ClearUnread(jid string) error {
-	_, err := s.db.Exec(`UPDATE chats SET unread = 0 WHERE jid = ?`, jid)
+	// Reading a chat also moves its mark to the newest message, so the
+	// editor can tell where the next unread block starts.
+	_, err := s.db.Exec(`
+		UPDATE chats SET unread = 0,
+			read_ts = MAX(read_ts, COALESCE((SELECT MAX(ts) FROM messages WHERE chat_jid = ?), 0))
+		WHERE jid = ?`, jid, jid)
 	return err
 }
 
@@ -294,38 +324,55 @@ func (s *Store) SetArchived(jid string, archived bool) error {
 	return err
 }
 
+// SetUnread adopts the phone's unread count from a history sync and moves
+// the read mark to just before the newest n incoming messages, so the
+// editor can put the divider where the unread block starts. When the phone
+// counts more than the stored history holds, 0 puts the divider at the top.
 func (s *Store) SetUnread(jid string, n int) error {
-	_, err := s.db.Exec(`UPDATE chats SET unread = ? WHERE jid = ?`, n, jid)
+	_, err := s.db.Exec(`
+		UPDATE chats SET unread = ?,
+			read_ts = COALESCE((
+				SELECT ts FROM messages WHERE chat_jid = ? AND from_me = 0
+				ORDER BY ts DESC LIMIT 1 OFFSET ?
+			), 0)
+		WHERE jid = ?`, n, jid, n, jid)
 	return err
 }
 
 // MarkUnread flags a chat unread the way the phone does: at least one
-// unread, keeping a real count that is already higher.
+// unread, keeping a real count that is already higher. The messages in it
+// are read, so the mark stays at the newest one and no divider appears.
 func (s *Store) MarkUnread(jid string) error {
-	_, err := s.db.Exec(`UPDATE chats SET unread = MAX(unread, 1) WHERE jid = ?`, jid)
+	_, err := s.db.Exec(`
+		UPDATE chats SET unread = MAX(unread, 1),
+			read_ts = MAX(read_ts, COALESCE((SELECT MAX(ts) FROM messages WHERE chat_jid = ?), 0))
+		WHERE jid = ?`, jid, jid)
 	return err
 }
 
 // ReadUpTo lowers a chat's unread count to the incoming messages newer than
 // ts, the time of the newest message read on another device. It never
-// raises the count: a receipt only ever says that something was read.
+// raises the count or lowers the mark: a receipt only ever says that
+// something was read.
 func (s *Store) ReadUpTo(jid string, ts int64) error {
 	_, err := s.db.Exec(`
 		UPDATE chats SET unread = MIN(unread, (
 			SELECT COUNT(*) FROM messages WHERE chat_jid = ? AND from_me = 0 AND ts > ?
-		)) WHERE jid = ?`, jid, ts, jid)
+		)), read_ts = MAX(read_ts, ?) WHERE jid = ?`, jid, ts, ts, jid)
 	return err
 }
 
 // CapUnreadAtOwnReply applies the phone's rule that sending in a chat reads
 // it, so no chat counts more unread messages than arrived after the last
 // one sent from this account. It repairs counts left behind by read
-// receipts this store never saw.
+// receipts this store never saw, and moves the mark to that reply.
 func (s *Store) CapUnreadAtOwnReply() error {
 	_, err := s.db.Exec(`
 		UPDATE chats SET unread = MIN(unread, (
 			SELECT COUNT(*) FROM messages m WHERE m.chat_jid = chats.jid AND m.from_me = 0
 			AND m.ts > (SELECT MAX(o.ts) FROM messages o WHERE o.chat_jid = chats.jid AND o.from_me = 1)
+		)), read_ts = MAX(read_ts, (
+			SELECT MAX(o.ts) FROM messages o WHERE o.chat_jid = chats.jid AND o.from_me = 1
 		)) WHERE unread > 0
 		AND EXISTS (SELECT 1 FROM messages o WHERE o.chat_jid = chats.jid AND o.from_me = 1)`)
 	return err
@@ -340,8 +387,8 @@ func (s *Store) ChatName(jid string) string {
 func (s *Store) GetChat(jid string) (Chat, error) {
 	var c Chat
 	var isGroup, archived int
-	err := s.db.QueryRow(`SELECT jid, name, is_group, last_ts, unread, archived, members_name FROM chats WHERE jid = ?`, jid).
-		Scan(&c.JID, &c.Name, &isGroup, &c.LastTS, &c.Unread, &archived, &c.membersName)
+	err := s.db.QueryRow(`SELECT jid, name, is_group, last_ts, unread, read_ts, archived, members_name FROM chats WHERE jid = ?`, jid).
+		Scan(&c.JID, &c.Name, &isGroup, &c.LastTS, &c.Unread, &c.ReadTS, &archived, &c.membersName)
 	c.IsGroup = isGroup == 1
 	c.Archived = archived == 1
 	c.Name = displayName(c)
@@ -374,7 +421,7 @@ func displayName(c Chat) string {
 
 func (s *Store) ListChats() ([]Chat, error) {
 	rows, err := s.db.Query(`
-		SELECT c.jid, c.name, c.is_group, c.last_ts, c.unread, c.archived, c.members_name,
+		SELECT c.jid, c.name, c.is_group, c.last_ts, c.unread, c.read_ts, c.archived, c.members_name,
 			COALESCE((SELECT text FROM messages m WHERE m.chat_jid = c.jid ORDER BY ts DESC LIMIT 1), '')
 		FROM chats c
 		WHERE c.last_ts > 0
@@ -387,7 +434,7 @@ func (s *Store) ListChats() ([]Chat, error) {
 	for rows.Next() {
 		var c Chat
 		var isGroup, archived int
-		if err := rows.Scan(&c.JID, &c.Name, &isGroup, &c.LastTS, &c.Unread, &archived, &c.membersName, &c.LastText); err != nil {
+		if err := rows.Scan(&c.JID, &c.Name, &isGroup, &c.LastTS, &c.Unread, &c.ReadTS, &archived, &c.membersName, &c.LastText); err != nil {
 			return nil, err
 		}
 		c.IsGroup = isGroup == 1
