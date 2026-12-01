@@ -152,6 +152,10 @@ function M.ensure_buf()
     end
   end, "Leave archived chats, or close WhatsApp")
   map("g?", wa.toggle_help, "All keys")
+  local paste = S.opts.keymaps and S.opts.keymaps.paste_image
+  if paste and paste ~= "" then
+    vim.keymap.set("n", paste, wa.paste_image, { buffer = buf, silent = true, desc = "Attach image from clipboard" })
+  end
   return buf
 end
 

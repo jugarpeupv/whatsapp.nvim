@@ -354,15 +354,29 @@ func TestGroupMessageInfoListsReaders(t *testing.T) {
 	receipt(alice, types.ReceiptTypeRead, 200)
 	receipt(bob, types.ReceiptTypeDelivered, 150)
 
+	reaction := &events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: gchat, Sender: alice},
+			ID:            "react1",
+			Timestamp:     time.Unix(300, 0),
+		},
+		Message: &waE2E.Message{ReactionMessage: &waE2E.ReactionMessage{
+			Key:  &waCommon.MessageKey{RemoteJID: proto.String(group), FromMe: proto.Bool(false), ID: proto.String(m.ID)},
+			Text: proto.String("👍"),
+		}},
+	}
+	w.handleMessage(reaction, true)
+	must(t, w.store.SetReaction(group, m.ID, w.cli.Store.ID.ToNonAD().String(), "❤️", 400))
+
 	info, err := w.MessageInfo(context.Background(), group, m.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(info) != 2 {
-		t.Fatalf("want two members, got %+v", info)
+	if len(info.Receipts) != 2 {
+		t.Fatalf("want two members, got %+v", info.Receipts)
 	}
 	by := map[string]ReceiptInfo{}
-	for _, r := range info {
+	for _, r := range info.Receipts {
 		by[r.JID] = r
 	}
 	a := by[alice.String()]
@@ -372,8 +386,18 @@ func TestGroupMessageInfoListsReaders(t *testing.T) {
 	if b := by[bob.String()]; b.DeliveredTS != 150 || b.ReadTS != 0 {
 		t.Fatalf("bob only delivered, got %+v", b)
 	}
-	if _, err := w.MessageInfo(context.Background(), "447700900105@s.whatsapp.net", m.ID); err == nil {
-		t.Fatal("direct chats have no group message info")
+	if len(info.Reactions) != 2 || info.Reactions[0].Emoji != "👍" || info.Reactions[0].Name == "" {
+		t.Fatalf("alice reacted, got %+v", info.Reactions)
+	}
+	if r := info.Reactions[1]; r.Emoji != "❤️" || !r.FromMe || r.Name != "You" {
+		t.Fatalf("our reaction is marked, got %+v", r)
+	}
+
+	direct, err := w.SendText(context.Background(), "447700900105@s.whatsapp.net", "direct", "")
+	must(t, err)
+	directInfo, err := w.MessageInfo(context.Background(), "447700900105@s.whatsapp.net", direct.ID)
+	if err != nil || len(directInfo.Receipts) != 0 {
+		t.Fatalf("direct chats have no read-by list: %+v %v", directInfo, err)
 	}
 }
 

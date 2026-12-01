@@ -220,6 +220,31 @@ func TestGroupReceiptsKeepEveryParticipant(t *testing.T) {
 	}
 }
 
+func TestReactionsReplaceAndRemove(t *testing.T) {
+	s := newTestStore(t)
+	const jid = "a@s.whatsapp.net"
+	_, err := s.InsertMessage(Message{ID: "m", ChatJID: jid, TS: 1})
+	must(t, err)
+	must(t, s.SetReaction(jid, "m", "alice@s.whatsapp.net", "👍", 10))
+	must(t, s.SetReaction(jid, "m", "alice@s.whatsapp.net", "❤️", 20))
+	must(t, s.SetReaction(jid, "m", "bob@s.whatsapp.net", "😂", 30))
+
+	msgs, err := s.ListMessages(jid, 10, 0)
+	must(t, err)
+	if len(msgs) != 1 || len(msgs[0].Reactions) != 2 {
+		t.Fatalf("want two reactions on the message, got %+v", msgs)
+	}
+	if msgs[0].Reactions[0].Emoji != "❤️" || msgs[0].Reactions[0].Sender != "alice@s.whatsapp.net" {
+		t.Fatalf("alice's replacement is kept once, got %+v", msgs[0].Reactions)
+	}
+	must(t, s.SetReaction(jid, "m", "alice@s.whatsapp.net", "", 40))
+	reactions, err := s.MessageReactions(jid, "m")
+	must(t, err)
+	if len(reactions) != 1 || reactions[0].Sender != "bob@s.whatsapp.net" {
+		t.Fatalf("removing alice leaves bob, got %+v", reactions)
+	}
+}
+
 func TestCapUnreadAtOwnReply(t *testing.T) {
 	s := newTestStore(t)
 	const replied, silent = "a@s.whatsapp.net", "b@s.whatsapp.net"

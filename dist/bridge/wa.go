@@ -6,6 +6,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/jpeg"
+	_ "image/png"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -469,6 +473,10 @@ func (w *WA) handleMessage(evt *events.Message, live bool) {
 	if evt.Info.Chat.Server == types.BroadcastServer {
 		return
 	}
+	if evt.Message.GetReactionMessage() != nil {
+		w.handleReaction(evt, live)
+		return
+	}
 	ctx := context.Background()
 	if target, content, ok := w.edit(ctx, evt); ok {
 		w.applyEdit(w.canonical(ctx, evt.Info.Chat, evt.Info.RecipientAlt), target, content, live)
@@ -531,6 +539,41 @@ func (w *WA) handleMessage(evt *events.Message, live bool) {
 		}
 	}
 	w.out.Emit("message", map[string]interface{}{"chat_name": name, "message": m})
+}
+
+// handleReaction stores one emoji on a message. An empty emoji removes the
+// sender's reaction; the live event lets the editor redraw it immediately.
+func (w *WA) handleReaction(evt *events.Message, live bool) {
+	reaction := evt.Message.GetReactionMessage()
+	target := reaction.GetKey().GetID()
+	if target == "" {
+		return
+	}
+	ctx := context.Background()
+	chat := w.canonical(ctx, evt.Info.Chat, evt.Info.RecipientAlt)
+	sender := w.canonical(ctx, evt.Info.Sender, evt.Info.SenderAlt)
+	if evt.Info.IsFromMe && w.cli.Store.ID != nil {
+		sender = w.cli.Store.ID.ToNonAD()
+	}
+	ts := evt.Info.Timestamp.Unix()
+	if ts == 0 {
+		ts = time.Now().Unix()
+	}
+	if err := w.store.SetReaction(chat.String(), target, sender.String(), reaction.GetText(), ts); err != nil {
+		w.log.Warnf("reaction on %s: %v", target, err)
+		return
+	}
+	if !live {
+		return
+	}
+	w.out.Emit("message.reaction", map[string]interface{}{
+		"chat_jid":   chat.String(),
+		"message_id": target,
+		"sender":     sender.String(),
+		"emoji":      reaction.GetText(),
+		"ts":         ts,
+		"from_me":    evt.Info.IsFromMe,
+	})
 }
 
 // handleReceipt follows receipts in both directions. Our own receipts come
@@ -608,37 +651,63 @@ func (w *WA) handleReceipt(evt *events.Receipt) {
 	}
 }
 
-// MessageInfo lists who received or read one of our group messages, with
-// the time each receipt arrived.
-func (w *WA) MessageInfo(ctx context.Context, chatJID, msgID string) ([]ReceiptInfo, error) {
+// MessageInfo is the Status float: who received or read a message and who
+// reacted to it with which emoji.
+type MessageInfo struct {
+	Receipts  []ReceiptInfo `json:"receipts"`
+	Reactions []Reaction    `json:"reactions"`
+}
+
+func (w *WA) MessageInfo(ctx context.Context, chatJID, msgID string) (MessageInfo, error) {
 	chat, err := types.ParseJID(chatJID)
 	if err != nil {
-		return nil, fmt.Errorf("bad jid: %w", err)
-	}
-	if chat.Server != types.GroupServer {
-		return nil, errors.New("message info is only for group chats")
+		return MessageInfo{}, fmt.Errorf("bad jid: %w", err)
 	}
 	m, err := w.store.GetMessage(chatJID, msgID)
 	if err != nil {
-		return nil, fmt.Errorf("unknown message %s", msgID)
+		return MessageInfo{}, fmt.Errorf("unknown message %s", msgID)
 	}
-	if !m.FromMe {
-		return nil, errors.New("message info is only for your own messages")
+	out := MessageInfo{Receipts: []ReceiptInfo{}, Reactions: []Reaction{}}
+	if chat.Server == types.GroupServer && m.FromMe {
+		receipts, err := w.store.MessageReceipts(chatJID, msgID)
+		if err != nil {
+			return MessageInfo{}, err
+		}
+		for i := range receipts {
+			participant, err := types.ParseJID(receipts[i].JID)
+			if err == nil {
+				receipts[i].Name = w.senderName(ctx, participant, "", false)
+			}
+			if receipts[i].Name == "" {
+				receipts[i].Name = receipts[i].JID
+			}
+		}
+		out.Receipts = receipts
 	}
-	receipts, err := w.store.MessageReceipts(chatJID, msgID)
+	reactions, err := w.store.MessageReactions(chatJID, msgID)
 	if err != nil {
-		return nil, err
+		return MessageInfo{}, err
 	}
-	for i := range receipts {
-		participant, err := types.ParseJID(receipts[i].JID)
+	var me string
+	if w.cli.Store.ID != nil {
+		me = w.cli.Store.ID.ToNonAD().String()
+	}
+	for i := range reactions {
+		if me != "" && reactions[i].Sender == me {
+			reactions[i].FromMe = true
+			reactions[i].Name = "You"
+			continue
+		}
+		participant, err := types.ParseJID(reactions[i].Sender)
 		if err == nil {
-			receipts[i].Name = w.senderName(ctx, participant, "", false)
+			reactions[i].Name = w.senderName(ctx, participant, "", false)
 		}
-		if receipts[i].Name == "" {
-			receipts[i].Name = receipts[i].JID
+		if reactions[i].Name == "" {
+			reactions[i].Name = reactions[i].Sender
 		}
 	}
-	return receipts, nil
+	out.Reactions = reactions
+	return out, nil
 }
 
 func (w *WA) handleHistorySync(evt *events.HistorySync) {
@@ -749,6 +818,25 @@ func (w *WA) senderName(ctx context.Context, jid types.JID, pushName string, fro
 	return jid.User
 }
 
+// replyContext quotes a stored message. The phone shows the reply's copy when
+// the original is no longer in the local history.
+func (w *WA) replyContext(ctx context.Context, chatJID, replyTo string) *waE2E.ContextInfo {
+	if replyTo == "" {
+		return nil
+	}
+	ctxInfo := &waE2E.ContextInfo{StanzaID: proto.String(replyTo)}
+	if q, err := w.store.GetMessage(chatJID, replyTo); err == nil {
+		ctxInfo.Participant = proto.String(q.Sender)
+		if q.raw != nil {
+			var qm waE2E.Message
+			if proto.Unmarshal(q.raw, &qm) == nil {
+				ctxInfo.QuotedMessage = &qm
+			}
+		}
+	}
+	return ctxInfo
+}
+
 func (w *WA) SendText(ctx context.Context, chatJID, text, replyTo string) (Message, error) {
 	chat, err := types.ParseJID(chatJID)
 	if err != nil {
@@ -761,17 +849,10 @@ func (w *WA) SendText(ctx context.Context, chatJID, text, replyTo string) (Messa
 	if replyTo == "" {
 		msg.Conversation = proto.String(text)
 	} else {
-		ctxInfo := &waE2E.ContextInfo{StanzaID: proto.String(replyTo)}
-		if q, err := w.store.GetMessage(chatJID, replyTo); err == nil {
-			ctxInfo.Participant = proto.String(q.Sender)
-			if q.raw != nil {
-				var qm waE2E.Message
-				if proto.Unmarshal(q.raw, &qm) == nil {
-					ctxInfo.QuotedMessage = &qm
-				}
-			}
+		msg.ExtendedTextMessage = &waE2E.ExtendedTextMessage{
+			Text:        proto.String(text),
+			ContextInfo: w.replyContext(ctx, chatJID, replyTo),
 		}
-		msg.ExtendedTextMessage = &waE2E.ExtendedTextMessage{Text: proto.String(text), ContextInfo: ctxInfo}
 	}
 	var resp whatsmeow.SendResponse
 	if w.fixture {
@@ -787,6 +868,105 @@ func (w *WA) SendText(ctx context.Context, chatJID, text, replyTo string) (Messa
 	}
 	if chat.Server != types.GroupServer {
 		m.Receipt = ReceiptSent
+	}
+	_ = w.store.UpsertChat(chatJID, "", chat.Server == types.GroupServer, m.TS)
+	_, _ = w.store.InsertMessage(m)
+	w.quote(ctx, &m)
+	return m, nil
+}
+
+// readImage validates a PNG or JPEG and returns its bytes, MIME and pixels.
+func readImage(path string) ([]byte, string, int, int, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, "", 0, 0, fmt.Errorf("image: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, "", 0, 0, errors.New("image is not a regular file")
+	}
+	if info.Size() > maxMediaBytes {
+		return nil, "", 0, 0, errors.New("image exceeds the 25 MiB limit")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, "", 0, 0, fmt.Errorf("read image: %w", err)
+	}
+	mime := http.DetectContentType(data)
+	if mime != "image/png" && mime != "image/jpeg" {
+		return nil, "", 0, 0, fmt.Errorf("unsupported image type %s", mime)
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, "", 0, 0, fmt.Errorf("read image: %w", err)
+	}
+	return data, mime, cfg.Width, cfg.Height, nil
+}
+
+// SendImage uploads one PNG or JPEG and sends it as an image message. The
+// caption and reply context belong to the first image of a batch; callers
+// send the rest with empty captions.
+func (w *WA) SendImage(ctx context.Context, chatJID, path, caption, replyTo string) (Message, error) {
+	chat, err := types.ParseJID(chatJID)
+	if err != nil {
+		return Message{}, fmt.Errorf("bad jid: %w", err)
+	}
+	if !w.cli.IsConnected() {
+		return Message{}, errors.New("not connected")
+	}
+	data, mime, width, height, err := readImage(path)
+	if err != nil {
+		return Message{}, err
+	}
+	upload, err := w.cli.Upload(ctx, data, whatsmeow.MediaImage)
+	if err != nil {
+		return Message{}, fmt.Errorf("upload image: %w", err)
+	}
+	img := &waE2E.ImageMessage{
+		Mimetype:      proto.String(mime),
+		URL:           proto.String(upload.URL),
+		DirectPath:    proto.String(upload.DirectPath),
+		MediaKey:      upload.MediaKey,
+		FileEncSHA256: upload.FileEncSHA256,
+		FileSHA256:    upload.FileSHA256,
+		FileLength:    proto.Uint64(upload.FileLength),
+		Width:         proto.Uint32(uint32(width)),
+		Height:        proto.Uint32(uint32(height)),
+		ContextInfo:   w.replyContext(ctx, chatJID, replyTo),
+	}
+	if caption != "" {
+		img.Caption = proto.String(caption)
+	}
+	msg := &waE2E.Message{ImageMessage: img}
+	resp, err := w.cli.SendMessage(ctx, chat, msg)
+	if err != nil {
+		return Message{}, err
+	}
+	ts := resp.Timestamp.Unix()
+	if ts == 0 {
+		ts = time.Now().Unix()
+	}
+	raw, _ := proto.Marshal(msg)
+	m := Message{
+		ID: resp.ID, ChatJID: chatJID, Sender: w.cli.Store.ID.ToNonAD().String(), SenderName: "me",
+		Text: caption, TS: ts, FromMe: true, MediaType: "image", Filename: filepath.Base(path),
+		QuotedID: replyTo, Cached: true, raw: raw,
+	}
+	if chat.Server != types.GroupServer {
+		m.Receipt = ReceiptSent
+	}
+	// Keep the sent file where the download and inline-image paths look for
+	// it, so it renders immediately instead of making a round trip.
+	if local, err := mediaPath(filepath.Join(w.dir, "media"), chatJID, resp.ID, extract(msg).Filename); err == nil {
+		if err := os.MkdirAll(filepath.Dir(local), 0o700); err != nil {
+			w.log.Warnf("cache sent image: %v", err)
+			m.Cached = false
+		} else if err := os.WriteFile(local, data, 0o600); err != nil {
+			w.log.Warnf("cache sent image: %v", err)
+			m.Cached = false
+		}
+	} else {
+		w.log.Warnf("cache sent image: %v", err)
+		m.Cached = false
 	}
 	_ = w.store.UpsertChat(chatJID, "", chat.Server == types.GroupServer, m.TS)
 	_, _ = w.store.InsertMessage(m)
@@ -842,8 +1022,26 @@ func (w *WA) React(ctx context.Context, chatJID, msgID, emoji string) error {
 		return nil
 	}
 	sender, _ := types.ParseJID(target.Sender)
-	_, err = w.cli.SendMessage(ctx, chat, w.cli.BuildReaction(chat, sender, types.MessageID(msgID), emoji))
-	return err
+	if _, err = w.cli.SendMessage(ctx, chat, w.cli.BuildReaction(chat, sender, types.MessageID(msgID), emoji)); err != nil {
+		return err
+	}
+	if w.cli.Store.ID == nil {
+		return nil
+	}
+	me := w.cli.Store.ID.ToNonAD()
+	ts := time.Now().Unix()
+	if err := w.store.SetReaction(chatJID, msgID, me.String(), emoji, ts); err != nil {
+		return err
+	}
+	w.out.Emit("message.reaction", map[string]interface{}{
+		"chat_jid":   chatJID,
+		"message_id": msgID,
+		"sender":     me.String(),
+		"emoji":      emoji,
+		"ts":         ts,
+		"from_me":    true,
+	})
+	return nil
 }
 
 // MarkRead clears the local counter and sends read receipts for recent

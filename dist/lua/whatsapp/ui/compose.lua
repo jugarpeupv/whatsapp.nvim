@@ -37,7 +37,11 @@ function M.ensure_buf(jid)
       wa.send_compose(jid)
     end,
   })
-  vim.keymap.set("n", "q", wa.cancel_reply, { buffer = buf, silent = true, desc = "Cancel reply" })
+  vim.keymap.set("n", "q", wa.cancel_reply, { buffer = buf, silent = true, desc = "Cancel reply or attachments" })
+  local paste = S.opts.keymaps and S.opts.keymaps.paste_image
+  if paste and paste ~= "" then
+    vim.keymap.set("n", paste, wa.paste_image, { buffer = buf, silent = true, desc = "Attach image from clipboard" })
+  end
   vim.keymap.set("n", "g?", wa.toggle_help, { buffer = buf, silent = true, desc = "All keys" })
   vim.keymap.set("n", "<Tab>", function() wa.focus_next(1) end, { buffer = buf, silent = true, desc = "Next pane" })
   vim.keymap.set("n", "<S-Tab>", function() wa.focus_next(-1) end, { buffer = buf, silent = true, desc = "Previous pane" })
@@ -60,10 +64,50 @@ function M.text(jid)
   return table.concat(lines, "\n")
 end
 
-function M.clear(jid)
+function M.clear_text(jid)
   local buf = M.ensure_buf(jid)
+  if not buf then
+    return
+  end
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "" })
   vim.bo[buf].modified = false
+end
+
+local function forget(path)
+  if path and vim.fn.filereadable(path) == 1 then
+    vim.fn.delete(path)
+  end
+end
+
+function M.clear_media(jid)
+  local draft = M.draft(jid)
+  if not draft then
+    return
+  end
+  for _, item in ipairs(draft.media or {}) do
+    forget(item.path)
+  end
+  draft.media = {}
+end
+
+-- Drop one sent attachment, leaving any others in the draft.
+function M.remove_media(jid, path)
+  local draft = M.draft(jid)
+  if not draft then
+    return
+  end
+  for i, item in ipairs(draft.media or {}) do
+    if item.path == path then
+      table.remove(draft.media, i)
+      forget(path)
+      return
+    end
+  end
+end
+
+function M.clear(jid)
+  M.clear_text(jid)
+  M.clear_media(jid)
 end
 
 -- Cut s to at most width display cells, marking the cut with an ellipsis.
@@ -95,15 +139,21 @@ function M.update_winbar()
   end
   local draft = M.draft()
   local reply = draft and draft.reply_to
+  local media = draft and draft.media and #draft.media or 0
   local keys = { { ":w", "send" }, { "g?", "help" } }
   local left
   if reply then
-    table.insert(keys, 1, { "q", "cancel" })
     local who, snippet = format.quote_parts(reply.from_me and "me" or reply.sender_name,
       reply.text, reply.media_type, reply.filename)
     left = "↳ " .. (who or "") .. ((who and snippet) and ": " or "") .. (snippet or "")
   else
     left = "→ " .. (S.current and recipient(S.current) or "nobody")
+  end
+  if media > 0 then
+    left = "[" .. media .. " img] " .. left
+  end
+  if reply or media > 0 then
+    table.insert(keys, 1, { "q", "cancel" })
   end
   local right, plain = {}, {}
   for _, k in ipairs(keys) do

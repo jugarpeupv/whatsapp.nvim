@@ -118,6 +118,26 @@ local function receipt_marks(m)
   return "", false
 end
 
+-- Reactions under a message, aggregated like the phone's emoji strip.
+local function reaction_text(m)
+  local counts, order = {}, {}
+  for _, r in ipairs(m.reactions or {}) do
+    local emoji = text.single_line(r.emoji or "")
+    if emoji ~= "" then
+      if not counts[emoji] then
+        counts[emoji] = 0
+        order[#order + 1] = emoji
+      end
+      counts[emoji] = counts[emoji] + 1
+    end
+  end
+  local parts = {}
+  for _, emoji in ipairs(order) do
+    parts[#parts + 1] = counts[emoji] > 1 and (emoji .. " " .. counts[emoji]) or emoji
+  end
+  return table.concat(parts, "  ")
+end
+
 local generic_names = { image = true, audio = true, video = true, sticker = true, document = true }
 
 -- What a reply quotes, as the phone's quote strip shows it: the sender's
@@ -293,6 +313,11 @@ function M.bubbles(messages, is_group, width, image_cols, read_ts)
       local from = #foot_prefix + #edited + #time + 1
       spans[#spans + 1] = { n3 - 1, from, from + #marks, read and "WhatsAppRead" or "WhatsAppTime" }
     end
+    local reactions = reaction_text(m)
+    if reactions ~= "" then
+      local line = indent .. "  " .. text.fit(reactions, math.max(1, width - #indent - 2))
+      add(line, nil, "WhatsAppReaction")
+    end
   end
   return lines, owners, spans, unread_row
 end
@@ -388,6 +413,11 @@ function M.conversation(messages, is_group, read_ts)
       local from = #lines[last] + 1
       lines[last] = lines[last] .. " edited"
       spans[#spans + 1] = { last - 1, from, -1, "WhatsAppTime" }
+    end
+    local reactions = reaction_text(m)
+    if reactions ~= "" then
+      local n = add(string.rep(" ", dw(prefix)) .. "  " .. reactions, nil)
+      spans[#spans + 1] = { n - 1, 0, -1, "WhatsAppReaction" }
     end
   end
   return lines, owners, spans, unread_row

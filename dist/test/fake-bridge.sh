@@ -6,6 +6,7 @@ set -u
 echo '{"event":"ready","data":{"paired":true,"connected":false}}'
 echo '{"event":"connected"}'
 pushed=0
+sent_media=0
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
   case "$line" in
@@ -22,6 +23,10 @@ while IFS= read -r line; do
     *'"method":"message.send"'*)
       text=$(printf '%s' "$line" | sed -E 's/.*"text":"([^"]*)".*/\1/')
       echo '{"id":'"$id"',"result":{"id":"sent1","chat_jid":"111@s.whatsapp.net","sender":"me","sender_name":"me","text":"'"$text"'","ts":1760400200,"from_me":true,"receipt":"sent"}}'
+      ;;
+    *'"method":"media.send"'*)
+      sent_media=$((sent_media+1))
+      echo '{"id":'"$id"',"result":{"id":"media'"$sent_media"'","chat_jid":"111@s.whatsapp.net","sender":"me","sender_name":"me","text":"","ts":1760400300,"from_me":true,"media_type":"image","filename":"clip.png","cached":true}}'
       ;;
     *'"method":"pair.start"'*)
       echo '{"event":"pair.qr","data":{"lines":["█▀▀▀█ ▄ █▀▀▀█","█ ▀ █ █ █ ▀ █","▀▀▀▀▀ ▀ ▀▀▀▀▀"],"code":"fake"}}'

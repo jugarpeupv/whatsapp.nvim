@@ -159,6 +159,17 @@ func dispatch(ctx context.Context, wa *WA, req Request) (interface{}, error) {
 			return nil, errors.New("empty message")
 		}
 		return wa.SendText(ctx, p.JID, p.Text, p.ReplyTo)
+	case "media.send":
+		var p struct {
+			JID     string `json:"jid"`
+			Path    string `json:"path"`
+			Caption string `json:"caption"`
+			ReplyTo string `json:"reply_to"`
+		}
+		if err := params(req, &p); err != nil {
+			return nil, err
+		}
+		return wa.SendImage(ctx, p.JID, p.Path, p.Caption, p.ReplyTo)
 	case "message.react":
 		var p struct {
 			JID   string `json:"jid"`

@@ -25,7 +25,11 @@ local defaults = {
   notify = true,
   mark_read_on_view = true,
   default_reaction = "👍",
+  reactions = { "👍", "❤️", "😂", "😮", "😢", "🙏" },
   layout = "bubbles", -- or "lines"
+  keymaps = {
+    paste_image = "<leader>ov", -- false disables it
+  },
   images = {
     mode = "auto", -- "auto" | "tag" | "kitty", see docs/configuration.md
     max_width = 60, -- cells; pictures fill the bubble up to this
@@ -47,6 +51,7 @@ local function define_highlights()
   hl("WhatsAppSender", { link = "Identifier" })
   hl("WhatsAppMe", { link = "String" })
   hl("WhatsAppRead", { fg = "#53bdeb" })
+  hl("WhatsAppReaction", { link = "Comment" })
   -- Underlined like a link: the tag responds to keys.
   local special = vim.api.nvim_get_hl(0, { name = "Special", link = false })
   hl("WhatsAppMedia", { fg = special.fg, underline = true })
@@ -322,6 +327,35 @@ local function wire_events()
       chat.render()
     end
   end)
+  client.on("message.reaction", function(d)
+    for _, m in ipairs(S.messages[d.chat_jid] or {}) do
+      if m.id == d.message_id then
+        local list = m.reactions or {}
+        local found = false
+        for i, r in ipairs(list) do
+          if r.sender == d.sender then
+            found = true
+            if d.emoji == "" then
+              table.remove(list, i)
+            else
+              r.emoji = d.emoji
+              r.ts = d.ts
+              r.from_me = d.from_me
+            end
+            break
+          end
+        end
+        if not found and d.emoji ~= "" then
+          list[#list + 1] = { sender = d.sender, emoji = d.emoji, ts = d.ts, from_me = d.from_me }
+        end
+        m.reactions = list
+        break
+      end
+    end
+    if S.current == d.chat_jid and S.layout_valid() then
+      chat.render()
+    end
+  end)
   client.on("fatal", function(d)
     S.fatal = d.error
     notify(d.error, vim.log.levels.ERROR)
@@ -544,6 +578,41 @@ end
 
 -- Actions ------------------------------------------------------------------
 
+-- Attach an image from the system clipboard to the open draft. Each press
+-- adds another attachment, so the same picture can be sent twice.
+function M.paste_image()
+  local jid = S.current
+  if not jid then
+    notify("no chat open", vim.log.levels.WARN)
+    return
+  end
+  local draft = compose.draft(jid)
+  if not draft then
+    return
+  end
+  if draft.sending then
+    notify("this draft is already sending", vim.log.levels.WARN)
+    return
+  end
+  require("whatsapp.clipboard").image(function(path, err)
+    if not path then
+      notify(err or "no image in the clipboard", vim.log.levels.WARN)
+      return
+    end
+    if S.drafts[jid] ~= draft then
+      vim.fn.delete(path)
+      return
+    end
+    draft.media = draft.media or {}
+    draft.media[#draft.media + 1] = { path = path }
+    if draft.buf and vim.api.nvim_buf_is_valid(draft.buf) then
+      vim.bo[draft.buf].modified = true
+    end
+    compose.update_winbar()
+    notify("attached image (" .. #draft.media .. ")")
+  end)
+end
+
 function M.send_compose(jid)
   jid = jid or S.current
   if not jid then
@@ -557,38 +626,125 @@ function M.send_compose(jid)
   end
   local text = compose.text(jid)
   local buf = draft.buf
-  if text == "" then
+  local media = {}
+  for _, item in ipairs(draft.media or {}) do
+    media[#media + 1] = item
+  end
+  if text == "" and #media == 0 then
     vim.bo[buf].modified = false
     return
   end
-  local params = { jid = jid, text = text }
   local reply = draft.reply_to
-  if reply then
-    params.reply_to = reply.id
-  end
   local tick = vim.api.nvim_buf_get_changedtick(buf)
-  draft.sending = true
-  client.request("message.send", params, function(err, sent)
-    draft.sending = false
-    if err then
-      notify("send failed: " .. err, vim.log.levels.ERROR)
-      return
-    end
-    -- Clear only the draft that was sent, and only if it has not been edited
-    -- while awaiting the response. Other chats have independent buffers.
-    if vim.api.nvim_buf_is_valid(buf) and vim.api.nvim_buf_get_changedtick(buf) == tick then
-      compose.clear(jid)
-      if draft.reply_to == reply then draft.reply_to = nil end
-    end
-    if S.current == jid then compose.update_winbar() end
+  local function unchanged()
+    return vim.api.nvim_buf_is_valid(buf) and vim.api.nvim_buf_get_changedtick(buf) == tick
+  end
+  local function append(sent)
     if S.messages[sent.chat_jid] then
       table.insert(S.messages[sent.chat_jid], sent)
+    end
+  end
+  local function refresh()
+    if S.current == jid then
+      compose.update_winbar()
     end
     -- Replying moves the cursor up to the quoted message, so following only
     -- from the bottom would leave the sent message out of view.
     chat.render({ bottom = S.current == jid })
     M.refresh_chats()
-  end)
+  end
+  draft.sending = true
+
+  if #media == 0 then
+    local params = { jid = jid, text = text }
+    if reply then
+      params.reply_to = reply.id
+    end
+    client.request("message.send", params, function(err, sent)
+      draft.sending = false
+      if err then
+        notify("send failed: " .. err, vim.log.levels.ERROR)
+        return
+      end
+      -- Clear only the draft that was sent, and only if it has not been
+      -- edited while awaiting the response. Other chats have independent
+      -- buffers.
+      if unchanged() then
+        compose.clear(jid)
+        if draft.reply_to == reply then
+          draft.reply_to = nil
+        end
+      end
+      append(sent)
+      refresh()
+    end)
+    return
+  end
+
+  local first = true
+  local sent_count = 0
+  local caption_sent = false
+  local function send_at(i)
+    if i > #media then
+      if unchanged() then
+        compose.clear_text(jid)
+        if draft.reply_to == reply then
+          draft.reply_to = nil
+        end
+      end
+      compose.clear_media(jid)
+      draft.sending = false
+      refresh()
+      return
+    end
+    local item = media[i]
+    local params = { jid = jid, path = item.path, caption = first and text or "" }
+    if first and reply then
+      params.reply_to = reply.id
+    end
+    client.request("media.send", params, function(err, sent)
+      if err then
+        draft.sending = false
+        if caption_sent then
+          if unchanged() then
+            compose.clear_text(jid)
+          end
+          if draft.reply_to == reply then
+            draft.reply_to = nil
+          end
+        end
+        if draft.buf and vim.api.nvim_buf_is_valid(draft.buf) and #draft.media > 0 then
+          vim.bo[draft.buf].modified = true
+        end
+        if sent_count == 0 then
+          notify("send failed: " .. err, vim.log.levels.ERROR)
+        else
+          notify("sent " .. sent_count .. " image(s), then failed: " .. err, vim.log.levels.ERROR)
+        end
+        compose.update_winbar()
+        chat.render()
+        M.refresh_chats()
+        return
+      end
+      sent_count = sent_count + 1
+      compose.remove_media(jid, item.path)
+      append(sent)
+      if first then
+        first = false
+        caption_sent = true
+        -- The caption and quote belong to the first message only.
+        if draft.reply_to == reply then
+          draft.reply_to = nil
+        end
+      end
+      if S.current == jid then
+        compose.update_winbar()
+      end
+      chat.render({ bottom = S.current == jid })
+      send_at(i + 1)
+    end)
+  end
+  send_at(1)
 end
 
 function M.reply_to(m)
@@ -602,26 +758,70 @@ end
 
 function M.cancel_reply()
   local draft = compose.draft()
-  if draft then draft.reply_to = nil end
+  if draft and draft.sending then
+    notify("this draft is already sending", vim.log.levels.WARN)
+    return
+  end
+  if draft then
+    draft.reply_to = nil
+    compose.clear_media()
+  end
   compose.update_winbar()
+end
+
+local function send_reaction(m, emoji)
+  client.request("message.react", { jid = m.chat_jid, id = m.id, emoji = emoji }, function(err)
+    if err then
+      notify("reaction failed: " .. err, vim.log.levels.ERROR)
+    end
+  end)
 end
 
 function M.react_to(m)
   if not m then
     return
   end
-  vim.ui.input({ prompt = "Reaction (empty = " .. S.opts.default_reaction .. "): " }, function(emoji)
-    if emoji == nil then
-      return
+  local default = S.opts.default_reaction or "👍"
+  local items, seen = {}, {}
+  local function add(emoji)
+    if emoji and emoji ~= "" and not seen[emoji] then
+      seen[emoji] = true
+      items[#items + 1] = emoji
     end
-    if emoji == "" then
-      emoji = S.opts.default_reaction
-    end
-    client.request("message.react", { jid = m.chat_jid, id = m.id, emoji = emoji }, function(err)
-      if err then
-        notify("reaction failed: " .. err, vim.log.levels.ERROR)
+  end
+  add(default)
+  local choices = type(S.opts.reactions) == "table" and S.opts.reactions or {}
+  for _, emoji in ipairs(choices) do
+    add(emoji)
+  end
+  items[#items + 1] = "Custom…"
+  items[#items + 1] = "Remove reaction"
+  vim.ui.select(items, {
+    prompt = "React",
+    format_item = function(item)
+      if item == default then
+        return item .. "  (default)"
       end
-    end)
+      return item
+    end,
+  }, function(item)
+    if item == nil then
+      return
+    elseif item == "Remove reaction" then
+      send_reaction(m, "")
+    elseif item == "Custom…" then
+      vim.ui.input({ prompt = "Reaction: ", default = default }, function(emoji)
+        if emoji == nil then
+          return
+        end
+        if emoji == "" then
+          emoji = default
+        end
+        send_reaction(m, emoji)
+      end)
+    else
+      send_reaction(m, item)
+    end
   end)
 end
 
@@ -818,13 +1018,14 @@ local function status_rows(rows, lines, spans)
 end
 
 local function show_status(m)
-  client.request("message.info", { jid = m.chat_jid, id = m.id }, function(err, receipts)
+  client.request("message.info", { jid = m.chat_jid, id = m.id }, function(err, info)
     if err then
       notify("message status: " .. err, vim.log.levels.ERROR)
       return
     end
+    info = info or {}
     local read, delivered = {}, {}
-    for _, r in ipairs(receipts or {}) do
+    for _, r in ipairs(info.receipts or {}) do
       local name = display.name((r.name and r.name ~= "" and r.name) or r.jid)
       local read_ts = r.read_ts or 0
       local delivered_ts = r.delivered_ts or 0
@@ -837,17 +1038,48 @@ local function show_status(m)
     table.sort(read, function(a, b) return a.name < b.name end)
     table.sort(delivered, function(a, b) return a.name < b.name end)
 
+    local reacted = {}
+    for _, r in ipairs(info.reactions or {}) do
+      local emoji = display.name(r.emoji or "")
+      if emoji ~= "" then
+        local name = r.from_me and "You" or display.name((r.name and r.name ~= "" and r.name) or r.sender)
+        reacted[#reacted + 1] = { name = name, emoji = emoji }
+      end
+    end
+    table.sort(reacted, function(a, b)
+      return a.name == b.name and a.emoji < b.emoji or a.name < b.name
+    end)
+
     local lines, spans = {}, {}
     lines[#lines + 1] = "Message status"
     spans[#spans + 1] = { #lines - 1, 0, -1, "Title" }
     lines[#lines + 1] = ""
-    lines[#lines + 1] = "Read by (" .. #read .. ")"
+    local chat = S.chat_by_jid[m.chat_jid]
+    if m.from_me and chat and chat.is_group then
+      lines[#lines + 1] = "Read by (" .. #read .. ")"
+      spans[#spans + 1] = { #lines - 1, 0, -1, "WhatsAppFilter" }
+      status_rows(read, lines, spans)
+      lines[#lines + 1] = ""
+      lines[#lines + 1] = "Delivered to (" .. #delivered .. ")"
+      spans[#spans + 1] = { #lines - 1, 0, -1, "WhatsAppFilter" }
+      status_rows(delivered, lines, spans)
+      lines[#lines + 1] = ""
+    end
+    lines[#lines + 1] = "Reactions (" .. #reacted .. ")"
     spans[#spans + 1] = { #lines - 1, 0, -1, "WhatsAppFilter" }
-    status_rows(read, lines, spans)
-    lines[#lines + 1] = ""
-    lines[#lines + 1] = "Delivered to (" .. #delivered .. ")"
-    spans[#spans + 1] = { #lines - 1, 0, -1, "WhatsAppFilter" }
-    status_rows(delivered, lines, spans)
+    if #reacted == 0 then
+      lines[#lines + 1] = "  nobody yet"
+      spans[#spans + 1] = { #lines - 1, 0, -1, "Comment" }
+    else
+      local name_w = 0
+      for _, r in ipairs(reacted) do
+        name_w = math.max(name_w, vim.fn.strdisplaywidth(r.name))
+      end
+      for _, r in ipairs(reacted) do
+        local pad = string.rep(" ", math.max(1, name_w - vim.fn.strdisplaywidth(r.name) + 2))
+        lines[#lines + 1] = "  " .. r.name .. pad .. r.emoji
+      end
+    end
     lines[#lines + 1] = ""
     lines[#lines + 1] = "q close"
     spans[#spans + 1] = { #lines - 1, 0, 1, "Special" }

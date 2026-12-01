@@ -80,6 +80,7 @@ Chat list (left):
 | `gU` `gu` `~` | Mark unread / read / toggle, mirrored to your phone |
 | `gx` `]m` `[m` | Open / next / previous media in the open chat |
 | `K` `L` | Older messages / toggle layout in the open chat |
+| `<leader>ov` | Attach the clipboard image to the open draft |
 | `<Tab>` `<S-Tab>` | Cycle panes |
 | `g?` | Keys |
 | `q` | Close WhatsApp |
@@ -92,12 +93,13 @@ Conversation (right):
 |---|---|
 | `i` `a` `o` | Jump to compose buffer in insert mode |
 | `R` | Reply to the message under the cursor |
-| `r` | React to the message under the cursor |
-| `<CR>` | Status on your group messages (a floating `Read by` / `Delivered to` list), otherwise the media menu: download, open, copy path |
+| `r` | Reaction picker for the message under the cursor (default, quick emoji, custom, remove) |
+| `<CR>` | Status on your group messages or any message with reactions (floating `Read by`, `Delivered to` and `Reactions`), otherwise the media menu: download, open, copy path |
 | `gx` | Open the link under the cursor in the browser; otherwise download the media if needed, then confirm before opening it in its default application |
 | `]m` `[m` | Next / previous media |
 | `K` | Load older messages |
 | `gU` `gu` `~` | Mark chat unread (closes it) / read / toggle |
+| `<leader>ov` | Attach the clipboard image to the open draft |
 | `L` | Toggle bubbles / lines |
 | `<Tab>` `<S-Tab>` | Cycle panes |
 | `g?` | All keys and commands |
@@ -107,8 +109,9 @@ Compose (bottom):
 
 | Key | What |
 |---|---|
-| `:w` | Send |
-| `q` | Cancel reply |
+| `:w` | Send text, captions and attached images |
+| `q` | Cancel reply and attachments |
+| `<leader>ov` | Attach the clipboard image |
 | `<CR>` `gx` | Media menu / open media, in normal mode |
 | `]m` `[m` | Next / previous media |
 | `<Tab>` `<S-Tab>` | Cycle panes |
@@ -136,6 +139,8 @@ require("whatsapp").setup({
   notify = true,            -- vim.notify for messages in chats you are not viewing
   mark_read_on_view = true, -- read receipts for the open chat while the terminal has focus
   default_reaction = "👍",
+  reactions = { "👍", "❤️", "😂", "😮", "😢", "🙏" },
+  keymaps = { paste_image = "<leader>ov" }, -- false disables clipboard images
   images = { mode = "auto" }, -- "tag" or "kitty"; auto picks kitty when the terminal supports it
 })
 ```
@@ -159,7 +164,7 @@ printf '{"id":1,"method":"status"}\n' | ./bin/wa-bridge -store /tmp/wa
 
 One JSON object per line. Requests carry an `id` and `method`; responses echo the `id` with `result` or `error`; events have no `id`.
 
-Methods: `status`, `pair.start`, `logout`, `chats.list`, `messages.list {jid, limit, before}`, `message.info {jid, id}`, `message.send {jid, text, reply_to}`, `message.react {jid, id, emoji}`, `chat.read {jid}`, `chat.unread {jid}`, `presence {available}`, `media.download {jid, id}`, `contacts.search {query}`.
+Methods: `status`, `pair.start`, `logout`, `chats.list`, `messages.list {jid, limit, before}`, `message.info {jid, id}`, `message.send {jid, text, reply_to}`, `media.send {jid, path, caption, reply_to}`, `message.react {jid, id, emoji}`, `chat.read {jid}`, `chat.unread {jid}`, `presence {available}`, `media.download {jid, id}`, `contacts.search {query}`.
 
 Events: `ready`, `unpaired`, `connected`, `disconnected`, `logged_out`, `pair.qr {lines}`, `pair.ok`, `pair.timeout`, `pair.error`, `typing {chat, sender, sender_name, state, media}`, `message {chat_name, message}`, `chats.changed`, `sync.progress`, `sync.done`, `appstate.waiting {name}`, `appstate.synced {name}`, `fatal`.
 

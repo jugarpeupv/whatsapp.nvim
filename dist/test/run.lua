@@ -168,6 +168,18 @@ return function()
   local line_read = table.concat(format.conversation({ own("read", "r2") }, false), "\n")
   check(line_read:find("✓✓", 1, true) ~= nil, "lines layout shows read ticks")
 
+  local reacted = own("sent", "rx")
+  reacted.reactions = {
+    { sender = "a", emoji = "👍" },
+    { sender = "b", emoji = "👍" },
+    { sender = "c", emoji = "❤️" },
+  }
+  local reacted_bubbles = table.concat(format.bubbles({ reacted }, false, 40), "\n")
+  check(reacted_bubbles:find("👍 2", 1, true) ~= nil and reacted_bubbles:find("❤️", 1, true) ~= nil,
+    "bubbles aggregate reactions by emoji")
+  local reacted_lines = table.concat(format.conversation({ reacted }, false), "\n")
+  check(reacted_lines:find("👍 2", 1, true) ~= nil, "lines layout aggregates reactions")
+
   -- Now the real UI against the fake bridge.
   local wa = require("whatsapp")
   wa.setup({ bin = root .. "/test/fake-bridge.sh", store = vim.fn.tempname(), notify = false, layout = "lines" })
@@ -436,6 +448,96 @@ return function()
   compose_ui.draft().reply_to = nil
   compose_ui.update_winbar()
 
+  -- Clipboard images: each press adds one, duplicates included, and :w sends
+  -- them as separate images with the caption on the first only.
+  for _, name in ipairs({ "list", "chat", "compose" }) do
+    local mapped = false
+    for _, m in ipairs(vim.api.nvim_buf_get_keymap(S.bufs[name], "n")) do
+      if m.desc == "Attach image from clipboard" then mapped = true end
+    end
+    check(mapped, "clipboard image key is mapped in " .. name)
+  end
+  local jid = "111@s.whatsapp.net"
+  local draft = compose_ui.draft(jid)
+  draft.media = {}
+  local clipboard = require("whatsapp.clipboard")
+  local real_image = clipboard.image
+  local temp = vim.fn.tempname() .. ".png"
+  vim.fn.writefile({ "png" }, temp)
+  clipboard.image = function(cb) cb(temp) end
+  wa.paste_image()
+  wa.paste_image()
+  clipboard.image = real_image
+  check(#draft.media == 2, "two pastes attach two images")
+  check(compose_bar().str:find("[2 img]", 1, true) ~= nil and compose_bar().str:find("q cancel", 1, true) ~= nil,
+    "the compose bar counts images and offers cancel")
+
+  vim.api.nvim_buf_set_lines(draft.buf, 0, -1, false, { "caption" })
+  draft.reply_to = { id = "m1" }
+  local calls = {}
+  local sent_n = 0
+  local real_request = client.request
+  client.request = function(method, params, cb)
+    if method == "media.send" then
+      sent_n = sent_n + 1
+      calls[#calls + 1] = vim.deepcopy(params)
+      cb(nil, { id = "sent-media-" .. sent_n, chat_jid = params.jid, sender = "me", sender_name = "me",
+        text = params.caption, ts = 1760400400 + sent_n, from_me = true, media_type = "image",
+        filename = "clip.png", cached = true })
+      return
+    end
+    return real_request(method, params, cb)
+  end
+  local saved_count = #S.messages[jid]
+  wa.send_compose(jid)
+  client.request = real_request
+  check(#calls == 2 and calls[1].caption == "caption" and calls[1].reply_to == "m1"
+    and calls[2].caption == "" and calls[2].reply_to == nil,
+    "images send one by one, caption and reply on the first")
+  check(#draft.media == 0 and draft.reply_to == nil and compose_ui.text(jid) == "" and vim.fn.filereadable(temp) == 0,
+    "a successful image send clears the draft and its files")
+  for i = #S.messages[jid], saved_count + 1, -1 do
+    table.remove(S.messages[jid], i)
+  end
+  chat_ui.render()
+
+  -- A failure after the first image keeps the rest in the draft and does not
+  -- resend the caption or quote on the retry.
+  local t1, t2 = vim.fn.tempname() .. ".png", vim.fn.tempname() .. ".png"
+  vim.fn.writefile({ "one" }, t1)
+  vim.fn.writefile({ "two" }, t2)
+  draft.media = { { path = t1 }, { path = t2 } }
+  vim.api.nvim_buf_set_lines(draft.buf, 0, -1, false, { "caption" })
+  draft.reply_to = { id = "m1" }
+  local media_calls = 0
+  client.request = function(method, params, cb)
+    if method == "media.send" then
+      media_calls = media_calls + 1
+      if media_calls == 1 then
+        cb(nil, { id = "sent-media-fail", chat_jid = params.jid, sender = "me", sender_name = "me",
+          text = params.caption, ts = 1760400500, from_me = true, media_type = "image",
+          filename = "clip.png", cached = true })
+      else
+        cb("boom")
+      end
+      return
+    end
+    return real_request(method, params, cb)
+  end
+  local saved_fail = #S.messages[jid]
+  wa.send_compose(jid)
+  client.request = real_request
+  check(media_calls == 2 and #draft.media == 1 and draft.media[1].path == t2
+    and compose_ui.text(jid) == "" and draft.reply_to == nil,
+    "a partial image send keeps the rest, without resending the caption")
+  check(vim.fn.filereadable(t1) == 0 and vim.fn.filereadable(t2) == 1,
+    "sent image files are dropped, unsent ones stay")
+  compose_ui.clear_media(jid)
+  for i = #S.messages[jid], saved_fail + 1, -1 do
+    table.remove(S.messages[jid], i)
+  end
+  chat_ui.render()
+
   -- Quotes always say something: the text, or a tag for media without it.
   local fq = format.quote
   check(fq({ quoted_id = "x", quoted_sender = "Bram Okafor", quoted_media_type = "voice", quoted_filename = "audio.ogg" }) == "Bram · [voice]", "a reply to a voice note quotes a tag")
@@ -613,8 +715,14 @@ return function()
   client.request = function(method, params, cb)
     if method == "message.info" then
       cb(nil, {
-        { jid = "a@s.whatsapp.net", name = "Alice", read_ts = 200, delivered_ts = 100 },
-        { jid = "b@s.whatsapp.net", name = "Bob", delivered_ts = 150 },
+        receipts = {
+          { jid = "a@s.whatsapp.net", name = "Alice", read_ts = 200, delivered_ts = 100 },
+          { jid = "b@s.whatsapp.net", name = "Bob", delivered_ts = 150 },
+        },
+        reactions = {
+          { sender = "a@s.whatsapp.net", name = "Alice", emoji = "👍" },
+          { sender = "me@s.whatsapp.net", name = "You", emoji = "❤️", from_me = true },
+        },
       })
     else
       return real_request(method, params, cb)
@@ -633,10 +741,49 @@ return function()
   check(float ~= before_win and vim.api.nvim_win_get_config(float).relative == "editor"
     and float_lines:find("Message status", 1, true) ~= nil
     and float_lines:find("Read by (1)", 1, true) ~= nil and float_lines:find("Alice", 1, true) ~= nil
-    and float_lines:find("Delivered to (1)", 1, true) ~= nil and float_lines:find("Bob", 1, true) ~= nil,
-    "Status opens a float with Read by and Delivered to")
+    and float_lines:find("Delivered to (1)", 1, true) ~= nil and float_lines:find("Bob", 1, true) ~= nil
+    and float_lines:find("Reactions (2)", 1, true) ~= nil and float_lines:find("👍", 1, true) ~= nil
+    and float_lines:find("You", 1, true) ~= nil and float_lines:find("❤️", 1, true) ~= nil,
+    "Status opens a float with receipts and reactions")
   check(vim.fn.maparg("q", "n", false, true).buffer == 1, "the status float closes with q")
   vim.api.nvim_win_close(float, true)
+
+  -- The react key opens a picker with the configured default, custom and
+  -- remove, and a live reaction updates the message in place.
+  local react_pick
+  vim.ui.select = function(items, opts, cb) react_pick = { items = items, prompt = opts.prompt, cb = cb } end
+  wa.react_to({ chat_jid = jid, id = "m2" })
+  vim.ui.select = real_select
+  check(react_pick.items[1] == "👍" and react_pick.items[#react_pick.items - 1] == "Custom…"
+    and react_pick.items[#react_pick.items] == "Remove reaction",
+    "reaction picker starts with the default and offers custom or remove")
+  local react_params
+  client.request = function(method, params, cb)
+    if method == "message.react" then
+      react_params = params
+      cb(nil)
+      return
+    end
+    return real_request(method, params, cb)
+  end
+  react_pick.cb(react_pick.items[1])
+  check(react_params.emoji == "👍", "the picker sends the chosen reaction")
+  client.request = real_request
+
+  local m2
+  for _, m in ipairs(S.messages[jid] or {}) do
+    if m.id == "m2" then m2 = m end
+  end
+  local saved_reactions = m2 and m2.reactions
+  events["message.reaction"]({ chat_jid = jid, message_id = "m2", sender = "a@s.whatsapp.net", emoji = "🎉", ts = 1 })
+  check(m2 and m2.reactions and m2.reactions[1].emoji == "🎉", "a live reaction reaches the message")
+  events["message.reaction"]({ chat_jid = jid, message_id = "m2", sender = "a@s.whatsapp.net", emoji = "", ts = 2 })
+  check(m2 and #m2.reactions == 0, "an empty reaction removes it")
+  if m2 then
+    m2.reactions = saved_reactions
+  end
+  chat_ui.render()
+
   local tag_line = vim.api.nvim_buf_get_lines(S.bufs.chat, 0, -1, false)
   check(table.concat(tag_line, "\n"):find("[voice 0:03 ⇣]", 1, true) ~= nil, "undownloaded media shows ⇣")
   check(table.concat(tag_line, "\n"):find("[image ✓]", 1, true) ~= nil, "cached media shows ✓")

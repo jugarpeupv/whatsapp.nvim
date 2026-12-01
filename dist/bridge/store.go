@@ -43,6 +43,16 @@ type ReceiptInfo struct {
 	ReadTS      int64  `json:"read_ts,omitempty"`
 }
 
+// Reaction is one person's emoji on one message. A sender has at most one
+// reaction per message, as on the phone.
+type Reaction struct {
+	Sender string `json:"sender"`
+	Name   string `json:"name,omitempty"`
+	Emoji  string `json:"emoji"`
+	TS     int64  `json:"ts,omitempty"`
+	FromMe bool   `json:"from_me,omitempty"`
+}
+
 // Message is one row of a conversation as the editor sees it.
 type Message struct {
 	ID         string `json:"id"`
@@ -58,14 +68,15 @@ type Message struct {
 	QuotedText string `json:"quoted_text,omitempty"`
 	// What the quote needs when the quoted message has no text: who sent it
 	// ("me" for our own) and its media, so the editor can show a tag.
-	QuotedSender   string `json:"quoted_sender,omitempty"`
-	QuotedMedia    string `json:"quoted_media_type,omitempty"`
-	QuotedFilename string `json:"quoted_filename,omitempty"`
-	Seconds        int    `json:"seconds,omitempty"`
-	Waveform       []int  `json:"waveform,omitempty"`
-	Cached         bool   `json:"cached,omitempty"`
-	Edited         bool   `json:"edited,omitempty"`
-	Receipt        string `json:"receipt,omitempty"`
+	QuotedSender   string     `json:"quoted_sender,omitempty"`
+	QuotedMedia    string     `json:"quoted_media_type,omitempty"`
+	QuotedFilename string     `json:"quoted_filename,omitempty"`
+	Seconds        int        `json:"seconds,omitempty"`
+	Waveform       []int      `json:"waveform,omitempty"`
+	Cached         bool       `json:"cached,omitempty"`
+	Edited         bool       `json:"edited,omitempty"`
+	Receipt        string     `json:"receipt,omitempty"`
+	Reactions      []Reaction `json:"reactions,omitempty"`
 	raw            []byte
 }
 
@@ -114,6 +125,15 @@ CREATE TABLE IF NOT EXISTS message_receipts (
 	PRIMARY KEY (message_id, chat_jid, participant)
 );
 CREATE INDEX IF NOT EXISTS message_receipts_message ON message_receipts(chat_jid, message_id);
+CREATE TABLE IF NOT EXISTS reactions (
+	message_id TEXT NOT NULL,
+	chat_jid TEXT NOT NULL,
+	sender TEXT NOT NULL,
+	emoji TEXT NOT NULL,
+	ts INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (message_id, chat_jid, sender)
+);
+CREATE INDEX IF NOT EXISTS reactions_message ON reactions(chat_jid, message_id);
 `
 
 func OpenStore(path string) (*Store, error) {
@@ -354,6 +374,63 @@ func (s *Store) MessageReceipts(jid, id string) ([]ReceiptInfo, error) {
 	return out, rows.Err()
 }
 
+// SetReaction adds or replaces one sender's reaction, or removes it when the
+// emoji is empty. A sender has at most one reaction per message.
+func (s *Store) SetReaction(jid, msgID, sender, emoji string, ts int64) error {
+	if emoji == "" {
+		_, err := s.db.Exec(`DELETE FROM reactions WHERE chat_jid = ? AND message_id = ? AND sender = ?`,
+			jid, msgID, sender)
+		return err
+	}
+	_, err := s.db.Exec(`
+		INSERT INTO reactions (message_id, chat_jid, sender, emoji, ts) VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(message_id, chat_jid, sender) DO UPDATE SET
+			emoji = excluded.emoji, ts = excluded.ts`,
+		msgID, jid, sender, emoji, ts)
+	return err
+}
+
+// Reactions returns the reactions in a chat grouped by message, oldest first.
+func (s *Store) Reactions(jid string) (map[string][]Reaction, error) {
+	rows, err := s.db.Query(`
+		SELECT message_id, sender, emoji, ts FROM reactions
+		WHERE chat_jid = ? ORDER BY ts, sender`, jid)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string][]Reaction{}
+	for rows.Next() {
+		var id string
+		var r Reaction
+		if err := rows.Scan(&id, &r.Sender, &r.Emoji, &r.TS); err != nil {
+			return nil, err
+		}
+		out[id] = append(out[id], r)
+	}
+	return out, rows.Err()
+}
+
+// MessageReactions returns the reactions on one message, oldest first.
+func (s *Store) MessageReactions(jid, msgID string) ([]Reaction, error) {
+	rows, err := s.db.Query(`
+		SELECT sender, emoji, ts FROM reactions
+		WHERE chat_jid = ? AND message_id = ? ORDER BY ts, sender`, jid, msgID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Reaction{}
+	for rows.Next() {
+		var r Reaction
+		if err := rows.Scan(&r.Sender, &r.Emoji, &r.TS); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 // RenameChat sets a display name and fixes sender names on stored messages
 // from that contact, so history rendered before contacts synced catches up.
 func (s *Store) RenameChat(jid, name string) error {
@@ -427,7 +504,7 @@ func (s *Store) UnnamedChats() ([]Chat, error) {
 // Reset drops cached chats and messages, used on logout so a later pair
 // starts from the new account's history sync.
 func (s *Store) Reset() error {
-	_, err := s.db.Exec(`DELETE FROM message_receipts; DELETE FROM messages; DELETE FROM chats;`)
+	_, err := s.db.Exec(`DELETE FROM reactions; DELETE FROM message_receipts; DELETE FROM messages; DELETE FROM chats;`)
 	return err
 }
 
@@ -616,6 +693,13 @@ func (s *Store) ListMessages(jid string, limit int, beforeTS int64) ([]Message, 
 	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
 		out[i], out[j] = out[j], out[i]
 	}
+	reactions, err := s.Reactions(jid)
+	if err != nil {
+		return nil, err
+	}
+	for i := range out {
+		out[i].Reactions = reactions[out[i].ID]
+	}
 	if out == nil {
 		out = []Message{}
 	}
@@ -674,8 +758,11 @@ func (s *Store) SetMessageContent(jid, id, text, mediaType, filename string) err
 }
 
 func (s *Store) DeleteMessage(jid, id string) error {
-	_, err := s.db.Exec(`DELETE FROM message_receipts WHERE chat_jid = ? AND message_id = ?; DELETE FROM messages WHERE chat_jid = ? AND id = ?`,
-		jid, id, jid, id)
+	_, err := s.db.Exec(`
+		DELETE FROM reactions WHERE chat_jid = ? AND message_id = ?;
+		DELETE FROM message_receipts WHERE chat_jid = ? AND message_id = ?;
+		DELETE FROM messages WHERE chat_jid = ? AND id = ?`,
+		jid, id, jid, id, jid, id)
 	return err
 }
 

@@ -54,7 +54,8 @@ function M.ensure_buf()
     end
     local m = M.message_under_cursor()
     local c = m and S.chat_by_jid[m.chat_jid]
-    if m and m.from_me and c and c.is_group then
+    local reacted = m and m.reactions and #m.reactions > 0
+    if m and ((m.from_me and c and c.is_group) or reacted) then
       wa.message_menu(m)
     else
       wa.media_menu(M.media_target())
@@ -93,6 +94,10 @@ function M.ensure_buf()
     end
   end, "Close help or picture")
   map("g?", wa.toggle_help, "All keys")
+  local paste = S.opts.keymaps and S.opts.keymaps.paste_image
+  if paste and paste ~= "" then
+    vim.keymap.set("n", paste, wa.paste_image, { buffer = buf, silent = true, desc = "Attach image from clipboard" })
+  end
   map("L", M.toggle_layout, "Toggle bubble/line layout")
   vim.api.nvim_create_autocmd("CursorMoved", { buffer = buf, callback = M.update_hint })
   return buf

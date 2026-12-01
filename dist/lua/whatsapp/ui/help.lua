@@ -28,8 +28,8 @@ local keys = {
   chat = {
     { "i a o", "compose" },
     { "R", "reply to message under cursor" },
-    { "r", "react to message under cursor" },
-    { "<CR>", "status (groups) / media menu" },
+    { "r", "react to message under cursor (picker)" },
+    { "<CR>", "status (read/reactions) / media menu" },
     { "gx", "open link under cursor, else media (asks first)" },
     { "]m [m", "next / previous media" },
     { "K", "load older messages" },
@@ -40,7 +40,8 @@ local keys = {
   },
   compose = {
     { ":w", "send" },
-    { "q", "cancel reply" },
+    { "q", "cancel reply or attachments" },
+    { "<leader>ov", "attach image from clipboard" },
     { "<CR> gx", "media menu / open media (normal mode)" },
     { "]m [m", "next / previous media" },
     { "<Tab>", "next pane" },

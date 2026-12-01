@@ -52,7 +52,8 @@ The list of chats is shown on the left. Threads with unread messages are shown i
 - Archived chats stay out of the list, as on the phone: `<CR>` on the Archived row at the top opens them, `q` or `<BS>` goes back
 - `gU` / `gu` / `~` mark unread / read / toggle, mirrored to your phone (as a reminder, think of read as lowercase and unread as uppercase)
 - `<Tab>` / `<S-Tab>` cycle between the list, the conversation and the compose pane
-- `R` replies to the message under the cursor, `r` reacts to it
+- `R` replies to the message under the cursor, `r` opens the reaction picker (default, quick emoji, custom or remove)
+- Reactions show as emoji counts under each message; `<CR>` on a message with reactions opens `Status` with who reacted, plus read and delivered info on your group messages
 - `K` loads older messages, `L` toggles between bubbles and plain lines
 - `:w` in the compose pane sends; multi-line messages work
 - `g?` shows every key and command in the right-hand pane, `q` returns
@@ -64,6 +65,8 @@ Keys that act on the conversation also work from the chat list, so a shortcut ne
 **Attachments**
 
 Attachments show as a tag in the message: `[image photo.jpg ⇣]`, `[video clip.mp4 0:12 ⇣]`, and voice notes as duration plus waveform. `⇣` means not downloaded yet, `✓` means the file is in the local cache. `<CR>` opens a small menu (download, open, copy path), `gx` downloads if needed and opens in the default application, and `[m` / `]m` move between attachments. The target attachment carries a hint with these keys under it.
+
+To send a picture, press `<leader>ov` to attach the image in the clipboard. Press it again for another image, including the same one twice. `:w` sends them as separate image messages, with the buffer text as the caption on the first; `q` cancels the reply and the attachments. The key is configurable with `keymaps.paste_image`. On macOS install `pngpaste` (`brew install pngpaste`); without it the plugin tries `osascript`, and `sips` converts TIFF when needed.
 
 Links in messages are underlined and open whole even when they wrap: Cmd+click in iTerm, Ctrl+Shift+click in kitty, or `gx` with the cursor on one. Clicking works over SSH too; inside tmux it needs tmux 3.4+ with `set -as terminal-features ",*:hyperlinks"`.
 
